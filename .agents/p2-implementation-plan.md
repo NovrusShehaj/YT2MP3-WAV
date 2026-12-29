@@ -7,6 +7,11 @@ Goal: a reviewer can clone the repository, follow the README from a clean
 checkout through an offline demo and the test suite, inspect a real
 converted file, and finish with a clean Git status.
 
+Status (2026-12-29): P2.1, P2.2, P2.3 and P2.5 are complete; `v1.0.0` is
+tagged, CI is green and the GitHub release is published. P2.4 (the
+reproducible live download benchmark) remains open pending an authorized
+URL and a network environment where live yt-dlp extraction succeeds.
+
 ## Baseline audit (2026-12-29)
 
 - `.gitignore` already covers build trees, local binaries, generated media
@@ -89,8 +94,26 @@ converted file, and finish with a clean Git status.
   README/LICENSE/CHANGELOG/docs, generates combined `SHA256SUMS`, and
   creates/updates the GitHub release from CHANGELOG notes. Verified the
   Linux archive/checksum/release-notes steps locally.
-- [ ] Create and push the `v1.0.0` tag so the release workflow publishes
-  the artifacts/checksums on GitHub.
+- [x] Create and push the `v1.0.0` tag so the release workflow publishes
+  the artifacts/checksums on GitHub. The tag was moved from `9db66b5` to
+  the CI-green fix commit `eb7bb37` (`eb7bb3769a08f69f4200cb137e832da4640f43b3`)
+  before publishing:
+  - CI (push, `eb7bb37`): https://github.com/NovrusShehaj/YT2MP3-WAV/actions/runs/52624336687
+    — all 7 jobs passed (formatting, linux OFF/ON, linux-asan OFF/ON,
+    macos OFF/ON).
+  - CI (pull request, `eb7bb37`): https://github.com/NovrusShehaj/YT2MP3-WAV/actions/runs/52624346700
+    — passed.
+  - Release workflow: https://github.com/NovrusShehaj/YT2MP3-WAV/actions/runs/52624751627
+    — `Build linux-x86_64`, `Build macos-arm64` and `Publish GitHub release`
+    passed.
+  - Published release: https://github.com/NovrusShehaj/YT2MP3-WAV/releases/tag/v1.0.0
+    - `yt2mp3-v1.0.0-linux-x86_64.tar.gz` (81,119 bytes,
+      SHA-256 `f1e02dc02378c2f610c6bbc93f8e24cba22fa04f84d379e64b82ffca9eda55a1`)
+    - `yt2mp3-v1.0.0-macos-arm64.tar.gz` (60,115 bytes,
+      SHA-256 `ace267ef561c982297a1c933afb2ca83114ab68e41a07ef789a5cd2fe691a79b`)
+    - `SHA256SUMS` (199 bytes; downloaded assets verified locally with
+      `sha256sum -c SHA256SUMS`)
+    - Release notes extracted from `CHANGELOG.md` `[1.0.0]`.
 
 ## P2.4 Reproducible download benchmark
 
@@ -114,12 +137,24 @@ converted file, and finish with a clean Git status.
 - [x] CTest passes with `BUILD_API=OFF` (11/11) and `BUILD_API=ON`
   (12/12, including `http_lifecycle`); formatting dry-run passes with
   clang-format 18.
-- [ ] README commands work verbatim from a clean checkout through the
-  offline demo and tests. (Commands verified against the working tree;
-  full fresh-clone check awaits the next commit.)
-- [ ] `git status --short` is clean; no generated media or local binaries
-  remain tracked. (Generated artifacts are now unstaged/ignored; working
-  changes still need committing.)
+- [x] README commands work verbatim from a clean checkout through the
+  offline demo and tests. Verified 2026-12-29 by fresh-cloning the
+  published `v1.0.0` tag (`eb7bb37`) from GitHub into
+  `/tmp/opencode/yt2mp3-fresh-clone` and running the README commands:
+  - `cmake -S . -B build -DBUILD_API=OFF -DCMAKE_BUILD_TYPE=Release`
+  - `cmake --build build -j`
+  - `ctest --test-dir build --output-on-failure --no-tests=error` — 11/11 pass
+  - `sh tests/generate_fixture.sh build/fixture` then the offline MP3
+    demo produced `build/demo/output_sample.mp3` (ffprobe: mp3, 44100 Hz,
+    stereo, duration 3.056327 s)
+  - `cmake --install build --prefix build/install` installed
+    `build/install/bin/yt2mp3`; `--version` printed `yt2mp3 1.0.0`
+  - `git status --short` was clean after the documented build/demo/install
+    steps. Note: default-branch clone of the clone URL picks up these
+    changes once PR #1 is merged; the fresh-clone check used the
+    `v1.0.0` tag.
+- [x] `git status --short` is clean; no generated media or local binaries
+  remain tracked. Verified after the P2 documentation/closeout commit.
 
 ## Owner input / external blockers
 
@@ -127,8 +162,10 @@ converted file, and finish with a clean Git status.
 - **Benchmark input:** provide an authorized YouTube URL and a network
   environment where live download works (earlier live yt-dlp download was
   rejected by YouTube in this environment).
-- **Release identity:** resolved — `v1.0.0`, source archives plus Linux
-  x86_64 and macOS arm64 CLI archives + `SHA256SUMS`; API built from
-  source. Release workflow: `.github/workflows/release.yml`.
-- **macOS artifact:** produced by the `v*` release workflow on
-  `macos-latest` (arm64, verified by the workflow).
+- **Release identity:** resolved and published — `v1.0.0` release at
+  https://github.com/NovrusShehaj/YT2MP3-WAV/releases/tag/v1.0.0 with
+  source archives plus Linux x86_64 and macOS arm64 CLI archives +
+  `SHA256SUMS`; API built from source. Release workflow:
+  `.github/workflows/release.yml`.
+- **macOS artifact:** resolved — produced and tested by the `v*` release
+  workflow on `macos-latest` (arm64 verified by the workflow).
