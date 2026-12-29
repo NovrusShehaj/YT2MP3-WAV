@@ -478,11 +478,16 @@ void run() {
         fs::remove_all(outDir);
         yt2mp3::ConversionService service(fake, makeConfig(outDir));
         auto result = service.convert(good, "wav");
-        check(result.outputPath.parent_path() == outDir,
+        // The service canonicalizes its output directory; on macOS
+        // /var is a symlink to /private/var, so canonicalize the expected
+        // path before comparing.
+        const fs::path canonicalOut = fs::weakly_canonical(outDir);
+        check(result.outputPath.parent_path() == canonicalOut,
               "published file lands in the output directory");
         check(!fake.calls.empty() &&
-                  fs::path(fake.calls[0].request.workingDirectory)
-                          .parent_path() == outDir,
+                  fs::weakly_canonical(
+                      fs::path(fake.calls[0].request.workingDirectory)
+                          .parent_path()) == canonicalOut,
               "workspace is inside the destination directory");
         fs::remove_all(outDir);
     }

@@ -25,17 +25,17 @@ int main() {
     yt2mp3::PosixProcessRunner runner;
 
     yt2mp3::ProcessRequest ok;
-    ok.argv = {"/bin/true"};
+    ok.argv = {"/bin/sh", "-c", "exit 0"};
     auto okResult = runner.run(ok);
     check(!okResult.spawnFailed && !okResult.timedOut && okResult.exitCode == 0,
-          "/bin/true exits 0");
+          "/bin/sh exit 0 succeeds");
 
     yt2mp3::ProcessRequest fail;
-    fail.argv = {"/bin/false"};
+    fail.argv = {"/bin/sh", "-c", "exit 1"};
     auto failResult = runner.run(fail);
     check(!failResult.spawnFailed && !failResult.timedOut &&
               failResult.exitCode == 1,
-          "/bin/false exits 1");
+          "/bin/sh exit 1 reports 1");
 
     yt2mp3::ProcessRequest missing;
     missing.argv = {"/nonexistent/yt2mp3-tool-xyz"};

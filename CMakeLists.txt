@@ -35,16 +35,23 @@ target_compile_definitions(yt2mp3 PRIVATE YT2MP3_VERSION="${PROJECT_VERSION}")
 # ---------------------------------------------------------------------------
 if(BUILD_API)
     find_package(cpprestsdk REQUIRED)
-    find_package(Boost REQUIRED COMPONENTS system)
+    # Boost.System is header-only in current Boost releases (no separate
+    # component package); cpprestsdk's own config pulls the components it
+    # needs. Request only Boost headers here.
+    find_package(Boost REQUIRED)
     find_package(OpenSSL REQUIRED)
 
     add_executable(yt2mp3-API src/api_main.cpp)
     target_link_libraries(yt2mp3-API PRIVATE
         yt2mp3_core
         cpprestsdk::cpprest
-        ${Boost_LIBRARIES}
         ${OPENSSL_LIBRARIES}
     )
+    if(TARGET Boost::headers)
+        target_link_libraries(yt2mp3-API PRIVATE Boost::headers)
+    elseif(TARGET Boost::boost)
+        target_link_libraries(yt2mp3-API PRIVATE Boost::boost)
+    endif()
     target_include_directories(yt2mp3-API PRIVATE
         ${Boost_INCLUDE_DIRS}
         ${OPENSSL_INCLUDE_DIR}
