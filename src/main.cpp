@@ -86,11 +86,13 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // Validate input before checking tools, so a bad URL reports as a bad
-    // URL even on a machine with no media tools installed.
+    // Validate input once, before checking tools, so a bad URL reports as
+    // a bad URL even on a machine with no media tools installed. The
+    // parsed request (ID + format enum) is what the service receives; the
+    // strings are never parsed a second time.
+    yt2mp3::ConversionRequest request;
     try {
-        yt2mp3::parseYouTubeUrl(url);
-        yt2mp3::parseFormat(format);
+        request = yt2mp3::ConversionService::makeRequest(url, format);
     } catch (const yt2mp3::Error& e) {
         std::cerr << "Error: " << e.what() << "\n";
         return exitCodeFor(e.kind());
@@ -106,6 +108,11 @@ int main(int argc, char** argv) {
         std::cerr << "Error: ffmpeg not found on PATH\n";
         return 3;
     }
+    if (tools.ffprobe.empty()) {
+        std::cerr << "Error: ffprobe not found on PATH "
+                     "(required for stream verification)\n";
+        return 3;
+    }
 
     yt2mp3::PosixProcessRunner runner;
     yt2mp3::JobConfig config;
@@ -114,7 +121,7 @@ int main(int argc, char** argv) {
 
     try {
         yt2mp3::ConversionService service(runner, config);
-        yt2mp3::JobResult result = service.convert(url, format);
+        yt2mp3::JobResult result = service.convert(request);
         std::cout << "Saved " << result.mimeType << " file as "
                   << result.outputPath.string() << "\n";
         return 0;

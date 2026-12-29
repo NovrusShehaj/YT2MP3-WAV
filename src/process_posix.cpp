@@ -10,10 +10,12 @@
 // ProcessResult::spawnFailed, distinct from a nonzero exit code.
 #include "yt2mp3_core.h"
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,8 @@ extern char** environ;
 namespace yt2mp3 {
 
 namespace {
+
+std::atomic<unsigned long long> g_diagCounter{0};
 
 std::string readCapped(const std::string& path, std::size_t maxBytes) {
     std::string out;
@@ -72,22 +76,45 @@ ProcessResult PosixProcessRunner::run(const ProcessRequest& request) {
     for (auto& entry : argvStorage) argv.push_back(entry.data());
     argv.push_back(nullptr);
 
-    // Anonymous diagnostic files, unlinked immediately after creation so
-    // the child inherits fds that never leak into the filesystem. Use
-    // mkstemp for portability.
-    char outTemplate[] = "/tmp/yt2mp3-out-XXXXXX";
-    char errTemplate[] = "/tmp/yt2mp3-err-XXXXXX";
-    int fdOut = ::mkstemp(outTemplate);
-    int fdErr = ::mkstemp(errTemplate);
+    // Diagnostic files for the child's stdout/stderr. When the caller
+    // supplies a diagnostics directory (the service points it at the job
+    // workspace) the files live there: they count toward the workspace
+    // size cap and are removed with the workspace. Otherwise they go in
+    // the private temp directory and the runner deletes them before
+    // returning, on every path including spawn failure.
+    std::filesystem::path outPath;
+    std::filesystem::path errPath;
+    bool callerOwnsDiagnostics = !request.diagnosticsDirectory.empty();
+    if (callerOwnsDiagnostics) {
+        std::error_code ec;
+        std::filesystem::create_directories(request.diagnosticsDirectory, ec);
+        outPath = request.diagnosticsDirectory / "stdout.log";
+        errPath = request.diagnosticsDirectory / "stderr.log";
+    } else {
+        std::error_code ec;
+        std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+        if (ec) base = "/tmp";
+        outPath = base / ("yt2mp3-out-" + std::to_string(::getpid()) + "-" +
+                          std::to_string(++g_diagCounter) + ".log");
+        errPath = base / ("yt2mp3-err-" + std::to_string(::getpid()) + "-" +
+                          std::to_string(g_diagCounter) + ".log");
+    }
+
+    int fdOut = ::open(outPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fdErr = ::open(errPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    auto cleanupRunnerDiagnostics = [&]() {
+        if (callerOwnsDiagnostics) return;  // workspace cleanup owns them
+        std::error_code ec;
+        std::filesystem::remove(outPath, ec);
+        std::filesystem::remove(errPath, ec);
+    };
     if (fdOut < 0 || fdErr < 0) {
         if (fdOut >= 0) ::close(fdOut);
         if (fdErr >= 0) ::close(fdErr);
+        cleanupRunnerDiagnostics();
         result.spawnFailed = true;
         return result;
     }
-    // Keep the template paths until after the child is reaped; unlinking
-    // now would make the captured output unreadable by path. The parent
-    // closes its fds after spawning, so the files are not leaked.
 
     // stdin is /dev/null by default so no tool can block on a prompt.
     int fdIn = -1;
@@ -96,6 +123,7 @@ ProcessResult PosixProcessRunner::run(const ProcessRequest& request) {
         if (fdIn < 0) {
             ::close(fdOut);
             ::close(fdErr);
+            cleanupRunnerDiagnostics();
             result.spawnFailed = true;
             return result;
         }
@@ -106,6 +134,7 @@ ProcessResult PosixProcessRunner::run(const ProcessRequest& request) {
         ::close(fdIn);
         ::close(fdOut);
         ::close(fdErr);
+        cleanupRunnerDiagnostics();
         result.spawnFailed = true;
         return result;
     }
@@ -115,6 +144,7 @@ ProcessResult PosixProcessRunner::run(const ProcessRequest& request) {
         ::close(fdIn);
         ::close(fdOut);
         ::close(fdErr);
+        cleanupRunnerDiagnostics();
         result.spawnFailed = true;
         return result;
     }
@@ -142,6 +172,7 @@ ProcessResult PosixProcessRunner::run(const ProcessRequest& request) {
     ::close(fdErr);
 
     if (spawnErr != 0) {
+        cleanupRunnerDiagnostics();
         result.spawnFailed = true;
         return result;
     }
@@ -200,10 +231,9 @@ ProcessResult PosixProcessRunner::run(const ProcessRequest& request) {
     } else {
         result.exitCode = -1;
     }
-    result.stdoutCaptured = readCapped(outTemplate, request.maxCapturedBytes);
-    result.stderrCaptured = readCapped(errTemplate, request.maxCapturedBytes);
-    ::unlink(outTemplate);
-    ::unlink(errTemplate);
+    result.stdoutCaptured = readCapped(outPath.string(), request.maxCapturedBytes);
+    result.stderrCaptured = readCapped(errPath.string(), request.maxCapturedBytes);
+    cleanupRunnerDiagnostics();
     return result;
 }
 

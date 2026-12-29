@@ -481,6 +481,11 @@ ConversionService::ConversionService(ProcessRunner& runner, JobConfig config)
     if (config_.tools.ffmpeg.empty()) {
         throw Error(ErrorKind::kToolMissing, "ffmpeg not found on PATH");
     }
+    // Stream verification is mandatory, so ffprobe is required too.
+    if (config_.tools.ffprobe.empty()) {
+        throw Error(ErrorKind::kToolMissing,
+                    "ffprobe not found on PATH (required for stream verification)");
+    }
     if (config_.outputDirectory.empty()) {
         throw Error(ErrorKind::kInvalidInput, "output directory is not set");
     }
@@ -500,15 +505,26 @@ ConversionService::ConversionService(ProcessRunner& runner, JobConfig config)
     if (!canonEc) config_.outputDirectory = absolute;
 }
 
-JobResult ConversionService::convert(const std::string& url,
-                                     const std::string& format) {
-    return convert(url, parseFormat(format));
+ConversionRequest ConversionService::makeRequest(const std::string& url,
+                                                 const std::string& format) {
+    return {parseYouTubeUrl(url), parseFormat(format)};
 }
 
 JobResult ConversionService::convert(const std::string& url,
+                                     const std::string& format) {
+    return convert(makeRequest(url, format));
+}
+
+JobResult ConversionService::convert(const ParsedVideo& video,
                                      OutputFormat format) {
-    // Validation happens before any process can start.
-    ParsedVideo parsed = parseYouTubeUrl(url);
+    return convert(ConversionRequest{video, format});
+}
+
+JobResult ConversionService::convert(const ConversionRequest& request) {
+    // No string parsing here: the request was validated once at the
+    // boundary and carries the parsed ID and format enum.
+    const ParsedVideo& parsed = request.video;
+    const OutputFormat format = request.format;
 
     // The workspace lives inside the destination directory so publish is
     // always a same-filesystem operation.
@@ -518,6 +534,11 @@ JobResult ConversionService::convert(const std::string& url,
         downloadInputPath(workspace.path(), audioOnly);
     const std::filesystem::path stagedPath =
         workspace.path() / ("output." + std::string(formatExtension(format)));
+    // Child diagnostics live inside the workspace, so the size cap covers
+    // them and workspace cleanup removes them.
+    const std::filesystem::path diagnosticsDir = workspace.path() / "diag";
+    std::error_code diagEc;
+    std::filesystem::create_directory(diagnosticsDir, diagEc);
 
     // Enforce the size cap while the child is running, not after it
     // finishes. Returning false from onProgress terminates the child.
@@ -535,6 +556,7 @@ JobResult ConversionService::convert(const std::string& url,
                                    inputPath, audioOnly);
     downloadReq.timeoutMs = config_.downloadTimeoutMs;
     downloadReq.workingDirectory = workspace.path().string();
+    downloadReq.diagnosticsDirectory = diagnosticsDir;
     downloadReq.onProgress = workspaceWithinCap;
     ProcessResult download = runner_.run(downloadReq);
     if (download.aborted) {
@@ -556,6 +578,7 @@ JobResult ConversionService::convert(const std::string& url,
                                   stagedPath);
     convertReq.timeoutMs = config_.convertTimeoutMs;
     convertReq.workingDirectory = workspace.path().string();
+    convertReq.diagnosticsDirectory = diagnosticsDir;
     convertReq.onProgress = workspaceWithinCap;
     ProcessResult conversion = runner_.run(convertReq);
     if (conversion.aborted) {
@@ -573,13 +596,20 @@ JobResult ConversionService::convert(const std::string& url,
         throw capExceeded();
     }
 
-    // Verify the staged file before it can be published. When ffprobe is
-    // present its failure is fatal: a probe error is not "no streams".
-    if (!config_.tools.ffprobe.empty()) {
+    // Verify the staged file before it can be published. Verification is
+    // mandatory: the constructor already rejected a missing ffprobe, and
+    // a probe error or a stream mismatch is fatal. Nothing publishes
+    // without a successful stream check.
+    if (config_.tools.ffprobe.empty()) {
+        throw Error(ErrorKind::kToolMissing,
+                    "ffprobe not found on PATH (required for stream verification)");
+    }
+    {
         ProcessRequest probeReq;
         probeReq.argv = probeArgv(config_.tools.ffprobe, stagedPath);
         probeReq.timeoutMs = 30000;
         probeReq.workingDirectory = workspace.path().string();
+        probeReq.diagnosticsDirectory = diagnosticsDir;
         ProcessResult probe = runner_.run(probeReq);
         if (probe.spawnFailed || probe.timedOut || probe.exitCode != 0) {
             throw fromProcessResult(probe, "probe", config_.tools.ffprobe);
@@ -630,4 +660,98 @@ JobResult ConversionService::convert(const std::string& url,
     if (sizeEc) result.bytesWritten = 0;
     return result;
 }
+
+// ---------------------------------------------------------------------------
+// JobQueue
+// ---------------------------------------------------------------------------
+
+JobQueue::JobQueue(ConversionService& service, std::size_t maxConcurrent,
+                   std::size_t maxQueue)
+    : service_(service),
+      maxConcurrent_(maxConcurrent == 0 ? 1 : maxConcurrent),
+      maxQueue_(maxQueue) {
+    for (std::size_t i = 0; i < maxConcurrent_; ++i) {
+        workers_.emplace_back([this] { workerLoop(); });
+    }
+}
+
+JobQueue::~JobQueue() { shutdown(); }
+
+void JobQueue::shutdown() {
+    std::deque<std::shared_ptr<Pending>> abandoned;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_) return;
+        stopping_ = true;
+        abandoned.swap(queue_);
+    }
+    workCv_.notify_all();
+    // Queued jobs that never started get an explicit error instead of a
+    // broken promise (which would surface as future_error at the caller).
+    for (auto& pending : abandoned) {
+        try {
+            throw Error(ErrorKind::kBusy, "conversion queue is shutting down");
+        } catch (...) {
+            pending->promise.set_exception(std::current_exception());
+        }
+    }
+    for (auto& worker : workers_) {
+        if (worker.joinable()) worker.join();
+    }
+    workers_.clear();
+}
+
+std::size_t JobQueue::activeCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return active_;
+}
+
+std::size_t JobQueue::queuedCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return queue_.size();
+}
+
+std::shared_future<JobResult> JobQueue::submit(const ConversionRequest& request) {
+    auto pending = std::make_shared<Pending>();
+    pending->request = request;
+    std::shared_future<JobResult> future = pending->promise.get_future().share();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // Saturation: every worker is busy and the waiting room is full.
+        if (stopping_ || (active_ >= maxConcurrent_ && queue_.size() >= maxQueue_)) {
+            throw Error(ErrorKind::kBusy,
+                        "conversion queue is full; try again later");
+        }
+        queue_.push_back(pending);
+    }
+    workCv_.notify_one();
+    return future;
+}
+
+void JobQueue::workerLoop() {
+    for (;;) {
+        std::shared_ptr<Pending> pending;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            workCv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
+            if (stopping_) return;
+            pending = queue_.front();
+            queue_.pop_front();
+            ++active_;
+        }
+        try {
+            pending->promise.set_value(service_.convert(pending->request));
+        } catch (const std::exception& e) {
+            pending->promise.set_exception(std::current_exception());
+        } catch (...) {
+            pending->promise.set_exception(std::current_exception());
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            --active_;
+        }
+        idleCv_.notify_all();
+    }
+}
+
 }  // namespace yt2mp3

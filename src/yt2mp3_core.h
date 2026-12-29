@@ -1,11 +1,16 @@
 #ifndef YT2MP3_CORE_H
 #define YT2MP3_CORE_H
 
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
+#include <future>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace yt2mp3 {
@@ -22,6 +27,7 @@ enum class ErrorKind {
     kToolTimedOut,   // deadline hit; child was terminated and reaped
     kOutputExists,   // destination already exists; nothing was written
     kPublishFailed,  // staged output could not be published
+    kBusy,           // the bounded job queue is full
     kInternal        // unexpected internal failure
 };
 
@@ -66,6 +72,17 @@ struct ParsedVideo {
 
 ParsedVideo parseYouTubeUrl(const std::string& url);
 
+// A fully validated request: URL parsed to an ID and format parsed to an
+// enum exactly once, at the interface boundary. The service never
+// re-parses a string.
+struct ConversionRequest {
+    ParsedVideo video;
+    OutputFormat format;
+};
+
+ConversionRequest parseConversionRequest(const std::string& url,
+                                         const std::string& format);
+
 // ---------------------------------------------------------------------------
 // Process runner. Explicit argv, no shell. Implementations must report
 // spawn failure separately from a nonzero exit, and must terminate and
@@ -77,6 +94,12 @@ struct ProcessRequest {
     std::int64_t timeoutMs = 120000;
     std::size_t maxCapturedBytes = 65536;
     std::string workingDirectory;  // empty = inherit
+    // Where the runner writes the child's stdout/stderr. When set, the
+    // diagnostic files live inside the job workspace, so they are covered
+    // by the workspace size cap and removed with the workspace. When
+    // empty, the runner uses its own private temp files and deletes them
+    // before returning (including on spawn failure).
+    std::filesystem::path diagnosticsDirectory;
     // Invoked from the runner's wait loop while the child is alive. The
     // service uses it to abort a job whose workspace is growing past the
     // configured size cap *while* the child is still running. Return false
@@ -113,7 +136,7 @@ public:
 struct ToolPaths {
     std::string downloader;  // yt-dlp (preferred) or youtube-dl
     std::string ffmpeg;
-    std::string ffprobe;  // optional, used for stream verification when present
+    std::string ffprobe;  // required: stream verification before publish
 };
 
 ToolPaths resolveToolPaths();
@@ -131,8 +154,8 @@ ToolPaths resolveToolPaths();
 //   - a workspace size cap checked *while* each child runs, via the
 //     runner's onProgress hook: exceeding it terminates the child instead
 //     of only discovering the overshoot after the download finished;
-//   - ffprobe, when present, is mandatory verification: a probe failure
-//     fails the job, never publishes.
+//   - ffprobe is required: a missing ffprobe, a probe failure, or a
+//     stream mismatch fails the job and never publishes.
 // ---------------------------------------------------------------------------
 struct JobConfig {
     ToolPaths tools;
@@ -154,15 +177,67 @@ class ConversionService {
 public:
     ConversionService(ProcessRunner& runner, JobConfig config);
 
-    // Validate first, then run the job. Invalid input starts zero processes.
+    // The boundary entry point: validates the URL and format once and
+    // returns a request the service accepts without re-parsing. Invalid
+    // input throws Error(kInvalidInput) here, before any service exists
+    // or process starts.
+    static ConversionRequest makeRequest(const std::string& url,
+                                         const std::string& format);
+
+    // Run an already-validated request. Never re-parses strings.
+    JobResult convert(const ConversionRequest& request);
+
+    // Convenience for callers that hold raw strings: validates once and
+    // delegates to the request overload.
     JobResult convert(const std::string& url, const std::string& format);
 
-    // Same, but with an already-parsed format.
-    JobResult convert(const std::string& url, OutputFormat format);
+    // Convenience for callers that already parsed the URL.
+    JobResult convert(const ParsedVideo& video, OutputFormat format);
 
 private:
     ProcessRunner& runner_;
     JobConfig config_;
+};
+
+// ---------------------------------------------------------------------------
+// Bounded worker queue. Conversions run on a fixed pool of worker threads;
+// at most maxConcurrent jobs run at once and up to maxQueue more wait.
+// submit() throws Error(kBusy) when both limits are reached. The API
+// handler enqueues and returns; it never converts on a listener thread.
+// ---------------------------------------------------------------------------
+class JobQueue {
+public:
+    explicit JobQueue(ConversionService& service, std::size_t maxConcurrent = 2,
+                      std::size_t maxQueue = 8);
+    ~JobQueue();
+
+    JobQueue(const JobQueue&) = delete;
+    JobQueue& operator=(const JobQueue&) = delete;
+
+    // Runs the job asynchronously. Throws Error(kBusy) when saturated.
+    std::shared_future<JobResult> submit(const ConversionRequest& request);
+
+    std::size_t activeCount() const;
+    std::size_t queuedCount() const;
+
+private:
+    struct Pending {
+        ConversionRequest request;
+        std::promise<JobResult> promise;
+    };
+    void workerLoop();
+    void shutdown();
+
+    ConversionService& service_;
+    std::size_t maxConcurrent_;
+    std::size_t maxQueue_;
+    mutable std::mutex mutex_;
+    std::condition_variable workCv_;
+    std::condition_variable idleCv_;
+    std::deque<std::shared_ptr<Pending>> queue_;
+    std::vector<std::thread> workers_;
+    std::size_t active_ = 0;
+    bool stopping_ = false;
 };
 
 }  // namespace yt2mp3

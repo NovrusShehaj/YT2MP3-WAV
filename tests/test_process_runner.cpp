@@ -97,6 +97,51 @@ int main() {
           "onProgress abort terminates promptly (elapsed " +
               std::to_string(elapsed) + " ms)");
 
+    // Diagnostic files: a failed spawn must leave nothing behind in the
+    // runner's private temp location, and a caller-supplied diagnostics
+    // directory receives the child's output.
+    {
+        auto countTempLogs = []() {
+            std::error_code ec;
+            int count = 0;
+            for (auto it = std::filesystem::directory_iterator(
+                     std::filesystem::temp_directory_path(), ec);
+                 !ec && it != std::filesystem::directory_iterator();
+                 it.increment(ec)) {
+                const std::string name = it->path().filename().string();
+                if (name.rfind("yt2mp3-out-", 0) == 0 ||
+                    name.rfind("yt2mp3-err-", 0) == 0) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+        const int before = countTempLogs();
+        yt2mp3::ProcessRequest spawnFail;
+        spawnFail.argv = {"/nonexistent/yt2mp3-tool-abc"};
+        auto r = runner.run(spawnFail);
+        check(r.spawnFailed, "spawn failure still reported");
+        check(countTempLogs() == before,
+              "failed spawn leaves no diagnostic files in temp");
+    }
+    {
+        std::filesystem::path diagDir =
+            std::filesystem::temp_directory_path() / "yt2mp3-diag-test";
+        std::filesystem::remove_all(diagDir);
+        yt2mp3::ProcessRequest withDiag;
+        withDiag.argv = {"/bin/echo", "diagnostic text"};
+        withDiag.diagnosticsDirectory = diagDir;
+        auto r = runner.run(withDiag);
+        check(r.exitCode == 0, "diagnostics run exits 0");
+        check(r.stdoutCaptured.find("diagnostic text") != std::string::npos,
+              "stdout captured from diagnostics dir");
+        check(std::filesystem::exists(diagDir / "stdout.log"),
+              "stdout.log written inside diagnostics dir");
+        check(std::filesystem::exists(diagDir / "stderr.log"),
+              "stderr.log written inside diagnostics dir");
+        std::filesystem::remove_all(diagDir);
+    }
+
     std::cout << "process_runner: " << checks << " checks, " << failures
               << " failures\n";
     return failures == 0 ? 0 : 1;

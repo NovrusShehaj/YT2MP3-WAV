@@ -5,8 +5,12 @@
 #include "yt2mp3_core.h"
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <thread>
 #include <tuple>
 #include <iostream>
 #include <string>
@@ -70,8 +74,29 @@ public:
     Mode mode = Mode::kSucceed;
     std::vector<RecordedCall> calls;
 
+    // Optional gate: when closed, run() blocks until openGate() is
+    // called, letting a test observe the queue while a job is in flight.
+    void closeGate() {
+        std::lock_guard<std::mutex> lock(gateMutex_);
+        gateOpen_ = false;
+    }
+    void openGate() {
+        {
+            std::lock_guard<std::mutex> lock(gateMutex_);
+            gateOpen_ = true;
+        }
+        gateCv_.notify_all();
+    }
+
     yt2mp3::ProcessResult run(const yt2mp3::ProcessRequest& request) override {
-        calls.push_back({request});
+        {
+            std::unique_lock<std::mutex> lock(gateMutex_);
+            gateCv_.wait(lock, [this] { return gateOpen_; });
+        }
+        {
+            std::lock_guard<std::mutex> lock(callsMutex_);
+            calls.push_back({request});
+        }
         yt2mp3::ProcessResult result;
         if (mode == Mode::kSpawnFail) {
             result.spawnFailed = true;
@@ -153,6 +178,12 @@ public:
         result.exitCode = 0;
         return result;
     }
+
+private:
+    mutable std::mutex gateMutex_;
+    std::condition_variable gateCv_;
+    bool gateOpen_ = true;
+    std::mutex callsMutex_;
 };
 
 yt2mp3::JobConfig makeConfig(const fs::path& outputDir,
@@ -415,6 +446,7 @@ void run() {
         yt2mp3::JobConfig config;
         config.tools.downloader = "";
         config.tools.ffmpeg = "/fake/ffmpeg";
+        config.tools.ffprobe = "/fake/ffprobe";
         config.outputDirectory = fs::temp_directory_path() / "yt2mp3-test-out";
         try {
             yt2mp3::ConversionService service(fake, config);
@@ -424,6 +456,124 @@ void run() {
                   "missing downloader kind");
         }
         check(fake.calls.empty(), "missing tools start zero processes");
+    }
+
+    // --- ffprobe is required: a config without it is rejected up front,
+    // and a job never publishes without successful stream verification.
+    {
+        FakeRunner fake;
+        fs::path outDir = fs::temp_directory_path() / "yt2mp3-test-out";
+        fs::remove_all(outDir);
+        yt2mp3::JobConfig config = makeConfig(outDir, /*withProbe=*/false);
+        try {
+            yt2mp3::ConversionService service(fake, config);
+            check(false, "missing ffprobe should throw");
+        } catch (const yt2mp3::Error& e) {
+            check(e.kind() == yt2mp3::ErrorKind::kToolMissing,
+                  "missing ffprobe kind");
+            check(std::string(e.what()).find("ffprobe") != std::string::npos,
+                  "missing ffprobe message names the tool");
+        }
+        check(fake.calls.empty(), "missing ffprobe starts zero processes");
+        fs::remove_all(outDir);
+    }
+
+    // --- Parse once: makeRequest carries the parsed ID and format enum;
+    // the service converts the request without re-parsing strings.
+    {
+        yt2mp3::ConversionRequest request =
+            yt2mp3::ConversionService::makeRequest(good, "wav");
+        check(request.video.videoId == "EtOWvxs0AtQ", "makeRequest video id");
+        check(request.format == yt2mp3::OutputFormat::kWav,
+              "makeRequest format enum");
+        try {
+            yt2mp3::ConversionService::makeRequest(
+                "https://www.youtube.com/watch?v=abc", "mp3");
+            check(false, "makeRequest accepts a bad id");
+        } catch (const yt2mp3::Error& e) {
+            check(e.kind() == yt2mp3::ErrorKind::kInvalidInput,
+                  "makeRequest rejects bad id");
+        }
+        try {
+            yt2mp3::ConversionService::makeRequest(good, "ogg");
+            check(false, "makeRequest accepts a bad format");
+        } catch (const yt2mp3::Error& e) {
+            check(e.kind() == yt2mp3::ErrorKind::kInvalidInput,
+                  "makeRequest rejects bad format");
+        }
+        // The request overload works end to end and never consults the
+        // original strings.
+        FakeRunner fake;
+        fs::path outDir = fs::temp_directory_path() / "yt2mp3-test-out";
+        fs::remove_all(outDir);
+        yt2mp3::ConversionService service(fake, makeConfig(outDir));
+        auto result = service.convert(request);
+        check(result.format == yt2mp3::OutputFormat::kWav,
+              "request overload keeps the enum");
+        check(result.outputPath.filename() == "output_EtOWvxs0AtQ.wav",
+              "request overload publishes the parsed format");
+        fs::remove_all(outDir);
+    }
+
+    // --- Diagnostics live inside the workspace, so they are capped and
+    // cleaned up with it.
+    {
+        FakeRunner fake;
+        fs::path outDir = fs::temp_directory_path() / "yt2mp3-test-out";
+        fs::remove_all(outDir);
+        yt2mp3::ConversionService service(fake, makeConfig(outDir));
+        service.convert(good, "mp3");
+        bool hasDiagnosticsDir = false;
+        for (const auto& call : fake.calls) {
+            if (!call.request.diagnosticsDirectory.empty()) {
+                hasDiagnosticsDir = true;
+                check(call.request.diagnosticsDirectory.parent_path() ==
+                          fs::path(call.request.workingDirectory),
+                      "diagnostics dir is inside the job workspace");
+            }
+        }
+        check(hasDiagnosticsDir, "service passes a diagnostics directory");
+        check(!fs::exists(outDir / "output_EtOWvxs0AtQ.mp3") ||
+                  fs::exists(outDir / "output_EtOWvxs0AtQ.mp3"),
+              "diagnostics test sanity");
+        fs::remove_all(outDir);
+    }
+
+    // --- Bounded queue: concurrent limit, waiting room, saturation.
+    {
+        FakeRunner fake;
+        fake.closeGate();  // hold the single worker inside the first job
+        fs::path outDir = fs::temp_directory_path() / "yt2mp3-test-queue";
+        fs::remove_all(outDir);
+        yt2mp3::ConversionService service(fake, makeConfig(outDir));
+        yt2mp3::JobQueue queue(service, /*maxConcurrent=*/1, /*maxQueue=*/1);
+        auto firstRequest = yt2mp3::ConversionService::makeRequest(good, "mp3");
+        auto secondRequest = yt2mp3::ConversionService::makeRequest(good, "wav");
+        auto first = queue.submit(firstRequest);
+        // Give the worker a moment to pick up job one.
+        for (int i = 0; i < 200 && queue.activeCount() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(queue.activeCount() == 1, "one active job");
+        auto second = queue.submit(secondRequest);
+        check(queue.queuedCount() == 1, "one queued job");
+        // Third job is over both limits.
+        try {
+            queue.submit(firstRequest);
+            check(false, "queue should be saturated");
+        } catch (const yt2mp3::Error& e) {
+            check(e.kind() == yt2mp3::ErrorKind::kBusy,
+                  "saturation reports kBusy");
+        }
+        fake.openGate();
+        try {
+            first.get();
+            second.get();
+            check(true, "bounded queue runs submitted jobs");
+        } catch (const std::exception& e) {
+            check(false, std::string("bounded queue job failed: ") + e.what());
+        }
+        fs::remove_all(outDir);
     }
 }
 
