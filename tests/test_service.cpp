@@ -9,11 +9,11 @@
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <tuple>
-#include <iostream>
-#include <string>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -61,15 +61,15 @@ struct RecordedCall {
 class FakeRunner : public yt2mp3::ProcessRunner {
 public:
     enum class Mode {
-        kSucceed,       // produce the requested download / output.* and exit 0
-        kDownloadFail,  // download exits 1
-        kConvertFail,   // convert exits 1
-        kSpawnFail,     // every call fails to spawn
-        kTimeout,       // every call times out
-        kMissingOutput, // exits 0 but writes nothing
-        kWrongStreams,  // probe reports no audio
-        kProbeFail,     // probe exits 1 (verification must be fatal)
-        kOversized,     // download writes more than the workspace cap
+        kSucceed,        // produce the requested download / output.* and exit 0
+        kDownloadFail,   // download exits 1
+        kConvertFail,    // convert exits 1
+        kSpawnFail,      // every call fails to spawn
+        kTimeout,        // every call times out
+        kMissingOutput,  // exits 0 but writes nothing
+        kWrongStreams,   // probe reports no audio
+        kProbeFail,      // probe exits 1 (verification must be fatal)
+        kOversized,      // download writes more than the workspace cap
         kProbeOverCapWhileRunning,
         kProbeOverCapOnExit,
     };
@@ -110,8 +110,9 @@ public:
             result.exitCode = -1;
             return result;
         }
-        const bool isProbe = !request.argv.empty() &&
-                             request.argv[0].find("ffprobe") != std::string::npos;
+        const bool isProbe =
+            !request.argv.empty() &&
+            request.argv[0].find("ffprobe") != std::string::npos;
         if (isProbe) {
             if (mode == Mode::kProbeFail) {
                 result.exitCode = 1;
@@ -142,8 +143,9 @@ public:
             }
             return result;
         }
-        const bool isDownload = !request.argv.empty() &&
-                                request.argv[0].find("yt-dlp") != std::string::npos;
+        const bool isDownload =
+            !request.argv.empty() &&
+            request.argv[0].find("yt-dlp") != std::string::npos;
         if (isDownload) {
             if (mode == Mode::kDownloadFail) {
                 result.exitCode = 1;
@@ -155,13 +157,21 @@ public:
                 return result;
             }
             std::size_t oIndex = argIndex(request.argv, "-o");
-            if (oIndex != std::string::npos && oIndex + 1 < request.argv.size()) {
-                fs::path target(request.argv[oIndex + 1]);
-                // Emulate yt-dlp: --extract-audio --audio-format wav
-                // rewrites the -o extension to .wav.
-                if (containsArg(request.argv, "--extract-audio")) {
-                    target.replace_extension(".wav");
+            if (oIndex != std::string::npos &&
+                oIndex + 1 < request.argv.size()) {
+                // yt-dlp expands %(ext)s in the output template. Audio
+                // extraction yields .wav; video yields .mp4.
+                const bool audioOnly =
+                    containsArg(request.argv, "--extract-audio");
+                std::string templateStr = request.argv[oIndex + 1];
+                const std::string token = "%(ext)s";
+                const std::string ext = audioOnly ? "wav" : "mp4";
+                std::size_t pos = templateStr.find(token);
+                while (pos != std::string::npos) {
+                    templateStr.replace(pos, token.size(), ext);
+                    pos = templateStr.find(token, pos + ext.size());
                 }
+                fs::path target(templateStr);
                 if (mode == Mode::kOversized) {
                     // Grow past the cap while "running", then report
                     // aborted (as the real runner would when the
@@ -200,28 +210,29 @@ private:
     std::mutex callsMutex_;
 };
 
-yt2mp3::JobConfig makeConfig(const fs::path& outputDir,
-                             bool withProbe = true) {
+yt2mp3::JobConfig makeConfig(const fs::path& outputDir, bool withProbe = true) {
     yt2mp3::JobConfig config;
     config.tools.downloader = "/fake/yt-dlp";
     config.tools.ffmpeg = "/fake/ffmpeg";
-    if (withProbe) config.tools.ffprobe = "/fake/ffprobe";
+    if (withProbe)
+        config.tools.ffprobe = "/fake/ffprobe";
     config.outputDirectory = outputDir;
     config.downloadTimeoutMs = 1000;
     config.convertTimeoutMs = 1000;
     return config;
 }
 
-void expectError(yt2mp3::ConversionService& service,
-                 const std::string& url, const std::string& format,
-                 yt2mp3::ErrorKind kind, const std::string& label) {
+void expectError(yt2mp3::ConversionService& service, const std::string& url,
+                 const std::string& format, yt2mp3::ErrorKind kind,
+                 const std::string& label) {
     try {
         service.convert(url, format);
         check(false, label + ": expected error, got success");
     } catch (const yt2mp3::Error& e) {
         check(e.kind() == kind,
-              label + ": wrong kind (" + std::to_string(static_cast<int>(e.kind())) +
-                  ", wanted " + std::to_string(static_cast<int>(kind)) + ")");
+              label + ": wrong kind (" +
+                  std::to_string(static_cast<int>(e.kind())) + ", wanted " +
+                  std::to_string(static_cast<int>(kind)) + ")");
     }
 }
 
@@ -255,17 +266,19 @@ void run() {
             check(oIndex != std::string::npos && oIndex + 1 < dl.size(),
                   "download has -o target");
             if (oIndex != std::string::npos && oIndex + 1 < dl.size()) {
-                // yt-dlp rewrites the extension for --extract-audio, so
-                // audio-only jobs must request input.wav, not input.mp4.
-                check(fs::path(dl[oIndex + 1]).filename() == "input.wav",
-                      "audio-only download requests input.wav");
+                // The adapter passes an "input.%(ext)s" template; yt-dlp
+                // expands the extension (input.wav for audio extraction).
+                check(fs::path(dl[oIndex + 1]).filename() == "input.%(ext)s",
+                      "download uses the input template");
                 check(fs::path(dl[oIndex + 1]).parent_path() ==
                           fs::path(fake.calls[0].request.workingDirectory),
                       "download target is inside the job workspace");
             }
-            // The ffmpeg input must be the same file the downloader wrote.
-            check(fake.calls[1].request.argv[4] == fake.calls[0].request.argv[oIndex + 1],
-                  "ffmpeg reads the file the downloader produced");
+            // The ffmpeg input must be the file the downloader actually
+            // produced (the adapter locates it by its input.* name).
+            check(fs::path(fake.calls[1].request.argv[4]).filename() ==
+                      "input.wav",
+                  "ffmpeg reads the file the downloader produced (input.wav)");
             const auto& cv = fake.calls[1].request.argv;
             check(cv[0] == "/fake/ffmpeg", "ffmpeg is first argv item");
             check(containsArg(cv, "-nostdin"), "ffmpeg stdin disabled");
@@ -298,9 +311,9 @@ void run() {
             std::size_t oIndex = argIndex(fake.calls[0].request.argv, "-o");
             check(oIndex != std::string::npos &&
                       oIndex + 1 < fake.calls[0].request.argv.size() &&
-                      fs::path(fake.calls[0].request.argv[oIndex + 1]).filename() ==
-                          "input.mp4",
-                  "video download requests input.mp4");
+                      fs::path(fake.calls[0].request.argv[oIndex + 1])
+                              .filename() == "input.%(ext)s",
+                  "video download uses the input template");
         }
         fs::remove_all(outDir);
     }
@@ -338,7 +351,8 @@ void run() {
     }
 
     // --- Failure modes leave no published file and no workspace.
-    for (const auto& [mode, kind, label] : std::vector<std::tuple<FakeRunner::Mode, yt2mp3::ErrorKind, const char*>>{
+    for (const auto& [mode, kind, label] : std::vector<
+             std::tuple<FakeRunner::Mode, yt2mp3::ErrorKind, const char*>>{
              {FakeRunner::Mode::kDownloadFail, yt2mp3::ErrorKind::kToolFailed,
               "download failure"},
              {FakeRunner::Mode::kConvertFail, yt2mp3::ErrorKind::kToolFailed,
@@ -454,7 +468,9 @@ void run() {
         fs::remove_all(outDir);
     }
 
-    // --- Missing tools are reported at construction, before any process.
+    // --- A missing downloader is reported on the YouTube path, before
+    // any process starts. (A local-file job needs no downloader, so
+    // construction itself accepts an empty downloader.)
     {
         FakeRunner fake;
         yt2mp3::JobConfig config;
@@ -464,12 +480,14 @@ void run() {
         config.outputDirectory = fs::temp_directory_path() / "yt2mp3-test-out";
         try {
             yt2mp3::ConversionService service(fake, config);
-            check(false, "missing downloader should throw");
+            service.convert(good, "mp3");
+            check(false, "missing downloader should throw on the YouTube path");
         } catch (const yt2mp3::Error& e) {
             check(e.kind() == yt2mp3::ErrorKind::kToolMissing,
                   "missing downloader kind");
         }
-        check(fake.calls.empty(), "missing tools start zero processes");
+        check(fake.calls.empty(), "missing downloader starts zero processes");
+        fs::remove_all(config.outputDirectory);
     }
 
     // --- ffprobe is required: a config without it is rejected up front,
@@ -567,13 +585,16 @@ void run() {
             check(false, "oversized probe diagnostics prevent publishing");
         } catch (const yt2mp3::Error& e) {
             check(e.kind() == yt2mp3::ErrorKind::kToolFailed &&
-                      e.message().find("workspace size limit") != std::string::npos,
+                      e.message().find("workspace size limit") !=
+                          std::string::npos,
                   "oversized probe diagnostics report the workspace limit");
         }
         check(fake.calls.size() == 3, "workspace cap test reaches the probe");
-        check(fake.probeAborted == (mode == FakeRunner::Mode::kProbeOverCapWhileRunning),
+        check(fake.probeAborted ==
+                  (mode == FakeRunner::Mode::kProbeOverCapWhileRunning),
               "running probe is cancelled by the workspace limit");
-        check(fs::is_empty(outDir), "over-cap probe leaves no output or workspace");
+        check(fs::is_empty(outDir),
+              "over-cap probe leaves no output or workspace");
         fs::remove_all(outDir);
     }
 
@@ -586,7 +607,8 @@ void run() {
         yt2mp3::ConversionService service(fake, makeConfig(outDir));
         yt2mp3::JobQueue queue(service, /*maxConcurrent=*/1, /*maxQueue=*/1);
         auto firstRequest = yt2mp3::ConversionService::makeRequest(good, "mp3");
-        auto secondRequest = yt2mp3::ConversionService::makeRequest(good, "wav");
+        auto secondRequest =
+            yt2mp3::ConversionService::makeRequest(good, "wav");
         auto first = queue.submit(firstRequest);
         // Give the worker a moment to pick up job one.
         for (int i = 0; i < 200 && queue.activeCount() == 0; ++i) {
@@ -644,7 +666,8 @@ void run() {
                   "waiting count excludes jobs reserved for available workers");
             fake.openGate();
             for (auto& job : accepted) {
-                check(fs::exists(job.get().outputPath), "admitted job publishes");
+                check(fs::exists(job.get().outputPath),
+                      "admitted job publishes");
             }
         }
         fs::remove_all(outDir);

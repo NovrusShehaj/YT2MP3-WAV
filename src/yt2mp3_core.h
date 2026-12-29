@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -75,13 +76,69 @@ ParsedVideo parseYouTubeUrl(const std::string& url);
 // A fully validated request: URL parsed to an ID and format parsed to an
 // enum exactly once, at the interface boundary. The service never
 // re-parses a string.
+//
+// A request has one of two sources: a YouTube URL (downloaded first) or,
+// for repeatable offline runs, a local input file. Local paths exist only
+// in the CLI request; the HTTP API never accepts them.
+enum class SourceKind { kYouTube, kLocalFile };
+
 struct ConversionRequest {
-    ParsedVideo video;
-    OutputFormat format;
+    SourceKind source = SourceKind::kYouTube;
+    ParsedVideo video;  // kYouTube only
+    std::filesystem::path
+        localInput;  // kLocalFile only (absolute, regular file)
+    OutputFormat format = OutputFormat::kMp3;
+    // Opaque caller tag: the core never reads it. The API stores its job
+    // id here so completion callbacks run on a worker thread can update
+    // the right job record without a per-job thread.
+    std::string clientTag;
 };
 
 ConversionRequest parseConversionRequest(const std::string& url,
                                          const std::string& format);
+
+// Output profiles: one per format.
+//   MP3: stereo 44.1 kHz at 192 kb/s, libmp3lame.
+//   WAV: 16-bit PCM (pcm_s16le), stereo 44.1 kHz.
+//   MP4: video stream-copied when compatible, audio AAC 192 kb/s; the
+//        audio layout is preserved from the source (channels == 0 means
+//        "do not force"). If the copy fails, the documented fallback
+//        re-encodes video to H.264 (libx264, veryfast, CRF 23).
+struct OutputProfile {
+    OutputFormat format;
+    const char* container;           // "mp3" | "wav" | "mp4"
+    const char* audioCodec;          // required audio codec
+    int sampleRate = 44100;          // 0 = preserve source
+    int channels = 2;                // 0 = preserve source layout
+    int audioBitrateKbps = 0;        // 0 for lossless PCM
+    const char* videoCodec;          // nullptr for audio-only formats
+    const char* fallbackVideoCodec;  // MP4 re-encode fallback (nullptr if none)
+};
+const OutputProfile& profileFor(OutputFormat format);
+
+// ---------------------------------------------------------------------------
+// Downloader adapter. The service talks to one small interface, so the
+// concrete tool (yt-dlp or youtube-dl) is a startup choice, not a branch
+// inside the job. Tested with yt-dlp 2024.04.09.
+// ---------------------------------------------------------------------------
+class DownloaderAdapter {
+public:
+    virtual ~DownloaderAdapter() = default;
+    virtual const char* name() const = 0;
+    // Arguments for downloading canonicalUrl into outputTemplate
+    // (a path containing %(ext)s). Audio-only formats ask for the audio
+    // stream instead of a full video.
+    virtual std::vector<std::string> buildArgs(
+        const std::string& canonicalUrl,
+        const std::filesystem::path& outputTemplate,
+        OutputFormat format) const = 0;
+    // Locate the file the downloader actually produced in the workspace.
+    virtual std::filesystem::path locateOutput(
+        const std::filesystem::path& workspace) const = 0;
+};
+
+std::unique_ptr<DownloaderAdapter> makeDownloaderAdapter(
+    const std::string& downloaderPath);
 
 // ---------------------------------------------------------------------------
 // Process runner. Explicit argv, no shell. Implementations must report
@@ -112,7 +169,7 @@ struct ProcessResult {
     int exitCode = -1;
     std::string stdoutCaptured;
     std::string stderrCaptured;
-    bool timedOut = false;   // deadline hit; child terminated and reaped
+    bool timedOut = false;  // deadline hit; child terminated and reaped
     bool aborted = false;   // onProgress returned false; child terminated
     bool spawnFailed = false;
 };
@@ -163,6 +220,10 @@ struct JobConfig {
     std::int64_t downloadTimeoutMs = 300000;
     std::int64_t convertTimeoutMs = 180000;
     std::uintmax_t maxWorkspaceBytes = 1024ull * 1024ull * 1024ull;  // 1 GiB
+    // Optional: when a downloader path was resolved, the adapter built
+    // from it is used for the job; the service creates one from
+    // tools.downloader when this is null.
+    std::shared_ptr<DownloaderAdapter> downloader;
 };
 
 struct JobResult {
@@ -183,6 +244,12 @@ public:
     // or process starts.
     static ConversionRequest makeRequest(const std::string& url,
                                          const std::string& format);
+
+    // Offline request: a local input file instead of a YouTube URL. The
+    // file must exist and be a regular file; it is never downloaded.
+    // CLI-only: the HTTP API never accepts local paths.
+    static ConversionRequest makeLocalFileRequest(
+        const std::filesystem::path& input, const std::string& format);
 
     // Run an already-validated request. Never re-parses strings.
     JobResult convert(const ConversionRequest& request);
@@ -217,6 +284,17 @@ public:
     // Runs the job asynchronously. Throws Error(kBusy) when saturated.
     std::shared_future<JobResult> submit(const ConversionRequest& request);
 
+    // Completion callback invoked on the worker thread that ran the job,
+    // right after it finishes. No extra thread is created; the callback
+    // runs inside the bounded pool, so it must be quick and must not call
+    // submit() (it would block a worker). errorKind is ErrorKind cast to
+    // int, meaningful only when ok is false; clientTag is the request's
+    // opaque tag.
+    using CompletionCallback =
+        std::function<void(const ConversionRequest&, bool ok, const JobResult&,
+                           int errorKind, const std::string& message)>;
+    void setCompletionCallback(CompletionCallback callback);
+
     std::size_t activeCount() const;
     // Pending jobs without a reserved worker.
     std::size_t queuedCount() const;
@@ -239,6 +317,7 @@ private:
     std::vector<std::thread> workers_;
     std::size_t active_ = 0;
     bool stopping_ = false;
+    CompletionCallback completionCallback_;
 };
 
 }  // namespace yt2mp3

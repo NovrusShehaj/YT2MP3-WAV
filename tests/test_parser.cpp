@@ -95,8 +95,7 @@ void run() {
                   "10 characters");
     expectInvalid("https://www.youtube.com/watch?v=EtOWvxs0AtQQ",
                   "12 characters");
-    expectInvalid("https://www.youtube.com/watch?v=EtOWvxs0At%51",
-                  "escaped v");
+    expectInvalid("https://www.youtube.com/watch?v=EtOWvxs0At%51", "escaped v");
     expectInvalid("https://www.youtube.com/watch?v=EtOWvxs0AtQ%zz",
                   "bad escape in query");
     expectInvalid("https://youtu.be/EtOWvxs0AtQ?v=EtOWvxs0AtQ",

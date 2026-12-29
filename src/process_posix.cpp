@@ -38,13 +38,16 @@ std::atomic<unsigned long long> g_diagCounter{0};
 std::string readCapped(const std::string& path, std::size_t maxBytes) {
     std::string out;
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return out;
+    if (fd < 0)
+        return out;
     char buffer[8192];
     std::size_t remaining = maxBytes;
     while (remaining > 0) {
-        std::size_t want = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+        std::size_t want =
+            remaining < sizeof(buffer) ? remaining : sizeof(buffer);
         ssize_t got = ::read(fd, buffer, want);
-        if (got <= 0) break;
+        if (got <= 0)
+            break;
         out.append(buffer, static_cast<std::size_t>(got));
         remaining -= static_cast<std::size_t>(got);
     }
@@ -73,7 +76,8 @@ ProcessResult PosixProcessRunner::run(const ProcessRequest& request) {
                                          request.argv.end());
     std::vector<char*> argv;
     argv.reserve(argvStorage.size() + 1);
-    for (auto& entry : argvStorage) argv.push_back(entry.data());
+    for (auto& entry : argvStorage)
+        argv.push_back(entry.data());
     argv.push_back(nullptr);
 
     // Diagnostic files for the child's stdout/stderr. When the caller
@@ -93,24 +97,30 @@ ProcessResult PosixProcessRunner::run(const ProcessRequest& request) {
     } else {
         std::error_code ec;
         std::filesystem::path base = std::filesystem::temp_directory_path(ec);
-        if (ec) base = "/tmp";
+        if (ec)
+            base = "/tmp";
         outPath = base / ("yt2mp3-out-" + std::to_string(::getpid()) + "-" +
                           std::to_string(++g_diagCounter) + ".log");
         errPath = base / ("yt2mp3-err-" + std::to_string(::getpid()) + "-" +
                           std::to_string(g_diagCounter) + ".log");
     }
 
-    int fdOut = ::open(outPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    int fdErr = ::open(errPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fdOut =
+        ::open(outPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    int fdErr =
+        ::open(errPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     auto cleanupRunnerDiagnostics = [&]() {
-        if (callerOwnsDiagnostics) return;  // workspace cleanup owns them
+        if (callerOwnsDiagnostics)
+            return;  // workspace cleanup owns them
         std::error_code ec;
         std::filesystem::remove(outPath, ec);
         std::filesystem::remove(errPath, ec);
     };
     if (fdOut < 0 || fdErr < 0) {
-        if (fdOut >= 0) ::close(fdOut);
-        if (fdErr >= 0) ::close(fdErr);
+        if (fdOut >= 0)
+            ::close(fdOut);
+        if (fdErr >= 0)
+            ::close(fdErr);
         cleanupRunnerDiagnostics();
         result.spawnFailed = true;
         return result;
@@ -158,13 +168,13 @@ ProcessResult PosixProcessRunner::run(const ProcessRequest& request) {
     ::posix_spawn_file_actions_adddup2(&actions, fdOut, STDOUT_FILENO);
     ::posix_spawn_file_actions_adddup2(&actions, fdErr, STDERR_FILENO);
     if (!request.workingDirectory.empty()) {
-        ::posix_spawn_file_actions_addchdir_np(&actions,
-                                               request.workingDirectory.c_str());
+        ::posix_spawn_file_actions_addchdir_np(
+            &actions, request.workingDirectory.c_str());
     }
 
     pid_t pid = -1;
-    int spawnErr = ::posix_spawn(&pid, argv[0], &actions, &attrs,
-                                 argv.data(), environ);
+    int spawnErr =
+        ::posix_spawn(&pid, argv[0], &actions, &attrs, argv.data(), environ);
     ::posix_spawn_file_actions_destroy(&actions);
     ::posix_spawnattr_destroy(&attrs);
     ::close(fdIn);
@@ -177,9 +187,8 @@ ProcessResult PosixProcessRunner::run(const ProcessRequest& request) {
         return result;
     }
 
-    auto deadline =
-        std::chrono::steady_clock::now() +
-        std::chrono::milliseconds(request.timeoutMs);
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(request.timeoutMs);
     int status = 0;
     bool reaped = false;
     bool sentTerm = false;
@@ -192,7 +201,8 @@ ProcessResult PosixProcessRunner::run(const ProcessRequest& request) {
             reaped = true;
             break;
         }
-        if (waited < 0 && errno != EINTR) break;  // child vanished; treat as reaped
+        if (waited < 0 && errno != EINTR)
+            break;  // child vanished; treat as reaped
         auto now = std::chrono::steady_clock::now();
         // The onProgress hook is checked first: an over-cap workspace
         // should be stopped even if the deadline has not been hit yet.
@@ -231,8 +241,10 @@ ProcessResult PosixProcessRunner::run(const ProcessRequest& request) {
     } else {
         result.exitCode = -1;
     }
-    result.stdoutCaptured = readCapped(outPath.string(), request.maxCapturedBytes);
-    result.stderrCaptured = readCapped(errPath.string(), request.maxCapturedBytes);
+    result.stdoutCaptured =
+        readCapped(outPath.string(), request.maxCapturedBytes);
+    result.stderrCaptured =
+        readCapped(errPath.string(), request.maxCapturedBytes);
     cleanupRunnerDiagnostics();
     return result;
 }

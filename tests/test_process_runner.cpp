@@ -61,9 +61,8 @@ int main() {
                        std::chrono::steady_clock::now() - start)
                        .count();
     check(slowResult.timedOut, "sleep past deadline reports timedOut");
-    check(elapsed < 5000,
-          "deadline terminates child promptly (elapsed " +
-              std::to_string(elapsed) + " ms)");
+    check(elapsed < 5000, "deadline terminates child promptly (elapsed " +
+                              std::to_string(elapsed) + " ms)");
 
     // A child that ignores SIGTERM must still be killed and reaped.
     yt2mp3::ProcessRequest stubborn;
@@ -75,9 +74,8 @@ int main() {
                   std::chrono::steady_clock::now() - start)
                   .count();
     check(stubbornResult.timedOut, "stubborn child reports timedOut");
-    check(elapsed < 8000,
-          "SIGKILL fallback reaps stubborn child (elapsed " +
-              std::to_string(elapsed) + " ms)");
+    check(elapsed < 8000, "SIGKILL fallback reaps stubborn child (elapsed " +
+                              std::to_string(elapsed) + " ms)");
 
     // onProgress abort: the runner must terminate and reap the child
     // promptly, report aborted (not timedOut), and not wait out the
@@ -93,9 +91,8 @@ int main() {
                   .count();
     check(abortResult.aborted && !abortResult.timedOut,
           "onProgress=false reports aborted, not timedOut");
-    check(elapsed < 5000,
-          "onProgress abort terminates promptly (elapsed " +
-              std::to_string(elapsed) + " ms)");
+    check(elapsed < 5000, "onProgress abort terminates promptly (elapsed " +
+                              std::to_string(elapsed) + " ms)");
 
     // Diagnostic files: a failed spawn must leave nothing behind in the
     // runner's private temp location, and a caller-supplied diagnostics

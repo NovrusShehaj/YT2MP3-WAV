@@ -90,6 +90,51 @@ if(BUILD_TESTING)
                 -DTEST_ARGS=https://www.youtube.com/watch?v=EtOWvxs0AtQ
                 -DTEST_ARG2=--format -DTEST_ARG3=ogg
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_expect.cmake)
+
+    # --- Real offline FFmpeg integration tests. Registered only when
+    # ffmpeg and ffprobe are available; no network is used. The fixture is
+    # generated into a temp dir by tests/generate_fixture.sh.
+    find_program(FFMPEG_EXECUTABLE ffmpeg)
+    find_program(FFPROBE_EXECUTABLE ffprobe)
+    if(FFMPEG_EXECUTABLE AND FFPROBE_EXECUTABLE)
+        add_executable(test_integration tests/test_integration.cpp)
+        target_link_libraries(test_integration PRIVATE yt2mp3_core)
+        set(FIXTURE_DIR "${CMAKE_CURRENT_BINARY_DIR}/fixture")
+        add_test(NAME integration_fixture
+            COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/generate_fixture.sh
+                    ${FIXTURE_DIR})
+        set_tests_properties(integration_fixture PROPERTIES FIXTURES_SETUP fixture)
+        add_test(NAME integration
+            COMMAND test_integration)
+        set_tests_properties(integration PROPERTIES
+            FIXTURES_REQUIRED fixture
+            ENVIRONMENT "YT2MP3_FIXTURE_DIR=${FIXTURE_DIR}")
+    else()
+        message(STATUS "ffmpeg/ffprobe not found: skipping offline integration tests")
+    endif()
+
+    # --- OpenAPI contract check (needs python3 + PyYAML; skipped if absent).
+    find_program(PYTHON3_EXECUTABLE python3)
+    if(PYTHON3_EXECUTABLE)
+        execute_process(
+            COMMAND ${PYTHON3_EXECUTABLE} -c "import yaml"
+            RESULT_VARIABLE HAVE_YAML)
+        if(HAVE_YAML EQUAL 0)
+            add_test(NAME openapi_contract
+                COMMAND ${PYTHON3_EXECUTABLE}
+                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/openapi_check.py
+                        ${CMAKE_CURRENT_SOURCE_DIR}/docs/openapi.yaml)
+        else()
+            message(STATUS "PyYAML not available: skipping OpenAPI contract test")
+        endif()
+        # --- HTTP lifecycle test (API build only; uses stub tools, no network).
+        if(BUILD_API)
+            add_test(NAME http_lifecycle
+                COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/http_lifecycle_test.sh
+                        $<TARGET_FILE:yt2mp3-API> 18099)
+            set_tests_properties(http_lifecycle PROPERTIES TIMEOUT 120)
+        endif()
+    endif()
 endif()
 
 # Warnings: surface, don't hide.
