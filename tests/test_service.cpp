@@ -1,0 +1,437 @@
+// Service tests against a recording fake runner. No network, no real
+// ffmpeg/yt-dlp. The fake materialises the files the real tools would
+// produce, so publish, no-clobber, cleanup and stream-verification paths
+// are exercised for real.
+#include "yt2mp3_core.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <tuple>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+int failures = 0;
+int checks = 0;
+
+void check(bool condition, const std::string& label) {
+    ++checks;
+    if (!condition) {
+        ++failures;
+        std::cerr << "FAIL: " << label << "\n";
+    }
+}
+
+bool containsArg(const std::vector<std::string>& argv, const std::string& arg) {
+    return std::find(argv.begin(), argv.end(), arg) != argv.end();
+}
+
+std::size_t argIndex(const std::vector<std::string>& argv,
+                     const std::string& arg) {
+    auto it = std::find(argv.begin(), argv.end(), arg);
+    return it == argv.end() ? std::string::npos
+                            : static_cast<std::size_t>(it - argv.begin());
+}
+
+std::string readFile(const fs::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::string content((std::istreambuf_iterator<char>(in)),
+                        std::istreambuf_iterator<char>());
+    return content;
+}
+
+void writeFile(const fs::path& path, const std::string& content) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << content;
+}
+
+struct RecordedCall {
+    yt2mp3::ProcessRequest request;
+};
+
+class FakeRunner : public yt2mp3::ProcessRunner {
+public:
+    enum class Mode {
+        kSucceed,       // produce the requested download / output.* and exit 0
+        kDownloadFail,  // download exits 1
+        kConvertFail,   // convert exits 1
+        kSpawnFail,     // every call fails to spawn
+        kTimeout,       // every call times out
+        kMissingOutput, // exits 0 but writes nothing
+        kWrongStreams,  // probe reports no audio
+        kProbeFail,     // probe exits 1 (verification must be fatal)
+        kOversized,     // download writes more than the workspace cap
+    };
+    Mode mode = Mode::kSucceed;
+    std::vector<RecordedCall> calls;
+
+    yt2mp3::ProcessResult run(const yt2mp3::ProcessRequest& request) override {
+        calls.push_back({request});
+        yt2mp3::ProcessResult result;
+        if (mode == Mode::kSpawnFail) {
+            result.spawnFailed = true;
+            return result;
+        }
+        if (mode == Mode::kTimeout) {
+            result.timedOut = true;
+            result.exitCode = -1;
+            return result;
+        }
+        const bool isProbe = !request.argv.empty() &&
+                             request.argv[0].find("ffprobe") != std::string::npos;
+        if (isProbe) {
+            if (mode == Mode::kProbeFail) {
+                result.exitCode = 1;
+                result.stderrCaptured = "ffprobe: Invalid data found";
+                return result;
+            }
+            result.exitCode = 0;
+            // The staged filename tells the fake what the real ffprobe
+            // would report for each format.
+            const std::string& target = request.argv.back();
+            if (mode == Mode::kWrongStreams) {
+                result.stdoutCaptured = "video\n";
+            } else if (target.find(".mp4") != std::string::npos) {
+                result.stdoutCaptured = "video\naudio\n";
+            } else {
+                result.stdoutCaptured = "audio\n";
+            }
+            return result;
+        }
+        const bool isDownload = !request.argv.empty() &&
+                                request.argv[0].find("yt-dlp") != std::string::npos;
+        if (isDownload) {
+            if (mode == Mode::kDownloadFail) {
+                result.exitCode = 1;
+                result.stderrCaptured = "download boom";
+                return result;
+            }
+            if (mode == Mode::kMissingOutput) {
+                result.exitCode = 0;
+                return result;
+            }
+            std::size_t oIndex = argIndex(request.argv, "-o");
+            if (oIndex != std::string::npos && oIndex + 1 < request.argv.size()) {
+                fs::path target(request.argv[oIndex + 1]);
+                // Emulate yt-dlp: --extract-audio --audio-format wav
+                // rewrites the -o extension to .wav.
+                if (containsArg(request.argv, "--extract-audio")) {
+                    target.replace_extension(".wav");
+                }
+                if (mode == Mode::kOversized) {
+                    // Grow past the cap while "running", then report
+                    // aborted (as the real runner would when the
+                    // onProgress hook trips).
+                    writeFile(target, std::string(4096, 'x'));
+                    result.aborted = true;
+                    result.exitCode = 128 + 15;
+                    return result;
+                }
+                writeFile(target, "FAKE-VIDEO");
+            }
+            result.exitCode = 0;
+            return result;
+        }
+        // Conversion: last argv item is the staged output path.
+        if (mode == Mode::kConvertFail) {
+            result.exitCode = 2;
+            result.stderrCaptured = "convert boom";
+            return result;
+        }
+        if (mode == Mode::kMissingOutput) {
+            result.exitCode = 0;
+            return result;
+        }
+        if (!request.argv.empty()) {
+            writeFile(request.argv.back(), "FAKE-OUTPUT");
+        }
+        result.exitCode = 0;
+        return result;
+    }
+};
+
+yt2mp3::JobConfig makeConfig(const fs::path& outputDir,
+                             bool withProbe = true) {
+    yt2mp3::JobConfig config;
+    config.tools.downloader = "/fake/yt-dlp";
+    config.tools.ffmpeg = "/fake/ffmpeg";
+    if (withProbe) config.tools.ffprobe = "/fake/ffprobe";
+    config.outputDirectory = outputDir;
+    config.downloadTimeoutMs = 1000;
+    config.convertTimeoutMs = 1000;
+    return config;
+}
+
+void expectError(yt2mp3::ConversionService& service,
+                 const std::string& url, const std::string& format,
+                 yt2mp3::ErrorKind kind, const std::string& label) {
+    try {
+        service.convert(url, format);
+        check(false, label + ": expected error, got success");
+    } catch (const yt2mp3::Error& e) {
+        check(e.kind() == kind,
+              label + ": wrong kind (" + std::to_string(static_cast<int>(e.kind())) +
+                  ", wanted " + std::to_string(static_cast<int>(kind)) + ")");
+    }
+}
+
+void run() {
+    const std::string good = "https://www.youtube.com/watch?v=EtOWvxs0AtQ";
+
+    // --- Happy path: argv is exact, no shell, canonical URL, fixed names.
+    {
+        FakeRunner fake;
+        fs::path outDir = fs::temp_directory_path() / "yt2mp3-test-out";
+        fs::remove_all(outDir);
+        yt2mp3::ConversionService service(fake, makeConfig(outDir));
+        auto result = service.convert(good, "mp3");
+        check(result.videoId == "EtOWvxs0AtQ", "happy path video id");
+        check(result.mimeType == "audio/mpeg", "happy path mime type");
+        check(result.outputPath.filename() == "output_EtOWvxs0AtQ.mp3",
+              "happy path filename");
+        check(readFile(result.outputPath) == "FAKE-OUTPUT",
+              "published bytes came from staged output");
+        check(fake.calls.size() == 3,
+              "download + convert + probe = 3 calls (got " +
+                  std::to_string(fake.calls.size()) + ")");
+        if (fake.calls.size() >= 2) {
+            const auto& dl = fake.calls[0].request.argv;
+            check(dl[0] == "/fake/yt-dlp", "downloader is first argv item");
+            check(containsArg(dl, "--no-playlist"), "playlists disabled");
+            check(containsArg(dl, "--extract-audio"), "audio-only for mp3");
+            check(dl.back() == "https://www.youtube.com/watch?v=EtOWvxs0AtQ",
+                  "canonical URL passed as a single argv item");
+            std::size_t oIndex = argIndex(dl, "-o");
+            check(oIndex != std::string::npos && oIndex + 1 < dl.size(),
+                  "download has -o target");
+            if (oIndex != std::string::npos && oIndex + 1 < dl.size()) {
+                // yt-dlp rewrites the extension for --extract-audio, so
+                // audio-only jobs must request input.wav, not input.mp4.
+                check(fs::path(dl[oIndex + 1]).filename() == "input.wav",
+                      "audio-only download requests input.wav");
+                check(fs::path(dl[oIndex + 1]).parent_path() ==
+                          fs::path(fake.calls[0].request.workingDirectory),
+                      "download target is inside the job workspace");
+            }
+            // The ffmpeg input must be the same file the downloader wrote.
+            check(fake.calls[1].request.argv[4] == fake.calls[0].request.argv[oIndex + 1],
+                  "ffmpeg reads the file the downloader produced");
+            const auto& cv = fake.calls[1].request.argv;
+            check(cv[0] == "/fake/ffmpeg", "ffmpeg is first argv item");
+            check(containsArg(cv, "-nostdin"), "ffmpeg stdin disabled");
+            check(containsArg(cv, "-y"), "ffmpeg overwrite policy explicit");
+            check(containsArg(cv, "libmp3lame"), "mp3 encoder");
+            check(fs::path(cv.back()).filename() == "output.mp3",
+                  "fixed internal staged filename");
+            // Working directory must be the per-job workspace, and it must
+            // be gone after the job.
+            check(!fake.calls[0].request.workingDirectory.empty(),
+                  "job has a workspace");
+            check(!fs::exists(fake.calls[0].request.workingDirectory),
+                  "workspace cleaned up after success");
+        }
+        fs::remove_all(outDir);
+    }
+
+    // --- mp4: full-video download, no audio-only flag, video+audio probe.
+    {
+        FakeRunner fake;
+        fs::path outDir = fs::temp_directory_path() / "yt2mp3-test-out";
+        fs::remove_all(outDir);
+        yt2mp3::ConversionService service(fake, makeConfig(outDir));
+        auto result = service.convert("https://youtu.be/EtOWvxs0AtQ", "mp4");
+        check(result.mimeType == "video/mp4", "mp4 mime type");
+        check(!fake.calls.empty() &&
+                  !containsArg(fake.calls[0].request.argv, "--extract-audio"),
+              "mp4 downloads full video");
+        if (!fake.calls.empty()) {
+            std::size_t oIndex = argIndex(fake.calls[0].request.argv, "-o");
+            check(oIndex != std::string::npos &&
+                      oIndex + 1 < fake.calls[0].request.argv.size() &&
+                      fs::path(fake.calls[0].request.argv[oIndex + 1]).filename() ==
+                          "input.mp4",
+                  "video download requests input.mp4");
+        }
+        fs::remove_all(outDir);
+    }
+
+    // --- Invalid input starts zero processes.
+    {
+        FakeRunner fake;
+        fs::path outDir = fs::temp_directory_path() / "yt2mp3-test-out";
+        fs::remove_all(outDir);
+        yt2mp3::ConversionService service(fake, makeConfig(outDir));
+        expectError(service, "https://www.youtube.com/watch?v=abc", "mp3",
+                    yt2mp3::ErrorKind::kInvalidInput, "short id");
+        expectError(service, good, "ogg", yt2mp3::ErrorKind::kInvalidInput,
+                    "unsupported format");
+        expectError(service, "https://evil.com/watch?v=EtOWvxs0AtQ", "mp3",
+                    yt2mp3::ErrorKind::kInvalidInput, "lookalike host");
+        check(fake.calls.empty(), "invalid input starts zero processes");
+        fs::remove_all(outDir);
+    }
+
+    // --- Existing destination is preserved byte-for-byte.
+    {
+        FakeRunner fake;
+        fs::path outDir = fs::temp_directory_path() / "yt2mp3-test-out";
+        fs::remove_all(outDir);
+        fs::create_directories(outDir);
+        fs::path existing = outDir / "output_EtOWvxs0AtQ.mp3";
+        writeFile(existing, "PRE-EXISTING");
+        yt2mp3::ConversionService service(fake, makeConfig(outDir));
+        expectError(service, good, "mp3", yt2mp3::ErrorKind::kOutputExists,
+                    "existing file");
+        check(readFile(existing) == "PRE-EXISTING",
+              "existing file unchanged after collision");
+        fs::remove_all(outDir);
+    }
+
+    // --- Failure modes leave no published file and no workspace.
+    for (const auto& [mode, kind, label] : std::vector<std::tuple<FakeRunner::Mode, yt2mp3::ErrorKind, const char*>>{
+             {FakeRunner::Mode::kDownloadFail, yt2mp3::ErrorKind::kToolFailed,
+              "download failure"},
+             {FakeRunner::Mode::kConvertFail, yt2mp3::ErrorKind::kToolFailed,
+              "convert failure"},
+             {FakeRunner::Mode::kSpawnFail, yt2mp3::ErrorKind::kSpawnFailed,
+              "spawn failure"},
+             {FakeRunner::Mode::kTimeout, yt2mp3::ErrorKind::kToolTimedOut,
+              "timeout"},
+             {FakeRunner::Mode::kMissingOutput, yt2mp3::ErrorKind::kToolFailed,
+              "missing output"},
+             {FakeRunner::Mode::kWrongStreams, yt2mp3::ErrorKind::kToolFailed,
+              "wrong streams"},
+             {FakeRunner::Mode::kProbeFail, yt2mp3::ErrorKind::kToolFailed,
+              "probe failure"},
+         }) {
+        FakeRunner fake;
+        fake.mode = mode;
+        fs::path outDir = fs::temp_directory_path() / "yt2mp3-test-out";
+        fs::remove_all(outDir);
+        yt2mp3::ConversionService service(fake, makeConfig(outDir));
+        expectError(service, good, "mp3", kind, label);
+        check(!fs::exists(outDir / "output_EtOWvxs0AtQ.mp3"),
+              std::string(label) + ": no partial published file");
+        bool workspaceLeft = false;
+        for (const auto& call : fake.calls) {
+            if (!call.request.workingDirectory.empty() &&
+                fs::exists(call.request.workingDirectory)) {
+                workspaceLeft = true;
+            }
+        }
+        check(!workspaceLeft, std::string(label) + ": workspace cleaned up");
+        fs::remove_all(outDir);
+    }
+
+    // --- The workspace size cap trips while the download is running.
+    {
+        FakeRunner fake;
+        fake.mode = FakeRunner::Mode::kOversized;
+        fs::path outDir = fs::temp_directory_path() / "yt2mp3-test-out";
+        fs::remove_all(outDir);
+        yt2mp3::JobConfig config = makeConfig(outDir);
+        config.maxWorkspaceBytes = 1024;  // fake writes 4096 bytes
+        yt2mp3::ConversionService service(fake, config);
+        expectError(service, good, "mp3", yt2mp3::ErrorKind::kToolFailed,
+                    "workspace size cap");
+        check(!fs::exists(outDir / "output_EtOWvxs0AtQ.mp3"),
+              "size cap: no partial published file");
+        check(fake.calls.size() == 1, "size cap stops the job after download");
+        fs::remove_all(outDir);
+    }
+
+    // --- A workspace inside the destination directory publishes across
+    // filesystems: the staging dir is under the output root, so link(2)
+    // is always same-device.
+    {
+        FakeRunner fake;
+        fs::path outDir = fs::temp_directory_path() / "yt2mp3-test-out";
+        fs::remove_all(outDir);
+        yt2mp3::ConversionService service(fake, makeConfig(outDir));
+        auto result = service.convert(good, "wav");
+        check(result.outputPath.parent_path() == outDir,
+              "published file lands in the output directory");
+        check(!fake.calls.empty() &&
+                  fs::path(fake.calls[0].request.workingDirectory)
+                          .parent_path() == outDir,
+              "workspace is inside the destination directory");
+        fs::remove_all(outDir);
+    }
+
+    // --- A relative output directory must work: the service
+    // canonicalizes it, because child processes chdir into the workspace
+    // and relative argv paths would otherwise resolve against the wrong
+    // base directory.
+    {
+        FakeRunner fake;
+        fs::path scratch = fs::temp_directory_path() / "yt2mp3-test-rel";
+        fs::remove_all(scratch);
+        fs::create_directories(scratch);
+        fs::path previous = fs::current_path();
+        fs::current_path(scratch);
+        try {
+            yt2mp3::ConversionService service(fake, makeConfig("rel-out"));
+            auto result = service.convert(good, "mp3");
+            check(result.outputPath.is_absolute(),
+                  "relative output dir is canonicalized to absolute");
+            check(fs::exists(result.outputPath), "relative-dir job publishes");
+            check(fake.calls[0].request.workingDirectory.find('/') == 0,
+                  "workspace path is absolute");
+            fs::remove_all(scratch);
+        } catch (...) {
+            fs::current_path(previous);
+            throw;
+        }
+        fs::current_path(previous);
+    }
+
+    // --- Two jobs for one ID get independent workspaces.
+    {
+        FakeRunner fake;
+        fs::path outDir = fs::temp_directory_path() / "yt2mp3-test-out";
+        fs::remove_all(outDir);
+        yt2mp3::ConversionService service(fake, makeConfig(outDir));
+        auto first = service.convert(good, "mp3");
+        auto second = service.convert(good, "wav");
+        check(first.outputPath != second.outputPath,
+              "different formats publish different paths");
+        check(fake.calls.size() == 6, "two jobs ran (6 calls)");
+        if (fake.calls.size() >= 2) {
+            check(fake.calls[0].request.workingDirectory !=
+                      fake.calls[3].request.workingDirectory,
+                  "jobs use distinct workspaces");
+        }
+        fs::remove_all(outDir);
+    }
+
+    // --- Missing tools are reported at construction, before any process.
+    {
+        FakeRunner fake;
+        yt2mp3::JobConfig config;
+        config.tools.downloader = "";
+        config.tools.ffmpeg = "/fake/ffmpeg";
+        config.outputDirectory = fs::temp_directory_path() / "yt2mp3-test-out";
+        try {
+            yt2mp3::ConversionService service(fake, config);
+            check(false, "missing downloader should throw");
+        } catch (const yt2mp3::Error& e) {
+            check(e.kind() == yt2mp3::ErrorKind::kToolMissing,
+                  "missing downloader kind");
+        }
+        check(fake.calls.empty(), "missing tools start zero processes");
+    }
+}
+
+}  // namespace
+
+int main() {
+    run();
+    std::cout << "service: " << checks << " checks, " << failures
+              << " failures\n";
+    return failures == 0 ? 0 : 1;
+}

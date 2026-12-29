@@ -1,0 +1,20 @@
+# Build trees and generated binaries (existing tracked copies are
+# cleaned up in plan section 7; this prevents new ones from being added).
+/build/
+/build-*/
+/yt2mp3
+/yt2mp3-API
+*.o
+*.a
+
+# Generated media from local runs.
+MKV/
+MP3/
+MP4/
+*.mp3
+*.mp4
+*.wav
+*.mkv
+
+# OS noise.
+.DS_Store
