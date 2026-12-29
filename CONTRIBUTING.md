@@ -15,6 +15,7 @@ The same commands CI runs. Run them before opening a PR.
 cmake -S . -B build -DBUILD_API=OFF -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure --no-tests=error
+cmake --install build --prefix build/install   # -> build/install/bin/yt2mp3
 ```
 
 API-enabled build:
@@ -85,6 +86,15 @@ the difference between offline flag compatibility and live extraction.
 
 `tests/http_lifecycle_test.sh` sets `YT2MP3_API_RETENTION_MS` on a test
 server to exercise expiry; the default retention is 10 minutes.
+
+## Releases
+
+Before tagging a release, update the version in `CMakeLists.txt` and add a
+dated section to `CHANGELOG.md`, then run the Linux/macOS CI matrix and the
+full local test commands above. Release tags use `vX.Y.Z`; pushing a tag
+triggers `.github/workflows/release.yml`, which builds and tests the CLI,
+packages Linux x86_64 and macOS arm64 archives, generates `SHA256SUMS`,
+and creates or updates the GitHub release with notes from `CHANGELOG.md`.
 
 ## Formatting
 

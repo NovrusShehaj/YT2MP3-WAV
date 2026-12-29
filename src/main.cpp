@@ -6,6 +6,10 @@
 #include <iostream>
 #include <string>
 
+#ifndef YT2MP3_VERSION
+#define YT2MP3_VERSION "1.0.0"
+#endif
+
 namespace {
 
 void printUsage(std::ostream& out) {
@@ -56,7 +60,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--version") {
-            std::cout << "yt2mp3 0.1.0\n";
+            std::cout << "yt2mp3 " << YT2MP3_VERSION << "\n";
             return 0;
         }
         std::string* value = nullptr;

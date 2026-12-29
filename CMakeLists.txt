@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(yt2mp3 LANGUAGES CXX VERSION 0.1.0)
+project(yt2mp3 LANGUAGES CXX VERSION 1.0.0)
 
 # C++17: the core uses std::filesystem, structured bindings, and
 # std::optional-style idioms. (Previous builds used C++11.)
@@ -9,6 +9,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(BUILD_API "Build the optional loopback HTTP API (needs cpprestsdk, Boost, OpenSSL)" OFF)
 option(BUILD_TESTING "Build the CTest suite" ON)
+
+include(GNUInstallDirs)
 
 # ---------------------------------------------------------------------------
 # Core library: URL parsing, format enum, process runner, job isolation.
@@ -26,6 +28,7 @@ target_compile_features(yt2mp3_core PUBLIC cxx_std_17)
 # ---------------------------------------------------------------------------
 add_executable(yt2mp3 src/main.cpp)
 target_link_libraries(yt2mp3 PRIVATE yt2mp3_core)
+target_compile_definitions(yt2mp3 PRIVATE YT2MP3_VERSION="${PROJECT_VERSION}")
 
 # ---------------------------------------------------------------------------
 # API: opt-in only. All web dependency discovery is scoped to this target.
@@ -46,6 +49,15 @@ if(BUILD_API)
         ${Boost_INCLUDE_DIRS}
         ${OPENSSL_INCLUDE_DIR}
     )
+endif()
+
+# ---------------------------------------------------------------------------
+# Install rules: `cmake --install build --prefix <dir>` installs the CLI
+# (and the API when BUILD_API=ON) under <prefix>/bin.
+# ---------------------------------------------------------------------------
+install(TARGETS yt2mp3 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(BUILD_API)
+    install(TARGETS yt2mp3-API RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 endif()
 
 # ---------------------------------------------------------------------------
