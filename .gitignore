@@ -1,7 +1,7 @@
-# Build trees and generated binaries (existing tracked copies are
-# cleaned up in plan section 7; this prevents new ones from being added).
+# Build trees and generated binaries.
 /build/
 /build-*/
+/cmake-build-*/
 /yt2mp3
 /yt2mp3-API
 *.o
@@ -16,5 +16,10 @@ MP4/
 *.wav
 *.mkv
 
-# OS noise.
+# Python bytecode from local checks.
+__pycache__/
+*.pyc
+
+# OS and local tooling noise.
 .DS_Store
+/.perch/
