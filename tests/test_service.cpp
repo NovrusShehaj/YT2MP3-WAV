@@ -72,10 +72,12 @@ public:
         kOversized,      // download writes more than the workspace cap
         kProbeOverCapWhileRunning,
         kProbeOverCapOnExit,
+        kWrongCodecs,  // mp4 copy probe reports mp3 audio until fallback runs
     };
     Mode mode = Mode::kSucceed;
     std::vector<RecordedCall> calls;
     bool probeAborted = false;
+    bool mp4FallbackRan = false;
 
     // Optional gate: when closed, run() blocks until openGate() is
     // called, letting a test observe the queue while a job is in flight.
@@ -121,14 +123,20 @@ public:
             }
             result.exitCode = 0;
             // The staged filename tells the fake what the real ffprobe
-            // would report for each format.
+            // would report for each format. Lines are CSV (type,codec).
             const std::string& target = request.argv.back();
             if (mode == Mode::kWrongStreams) {
                 result.stdoutCaptured = "video\n";
             } else if (target.find(".mp4") != std::string::npos) {
-                result.stdoutCaptured = "video\naudio\n";
+                if (mode == Mode::kWrongCodecs && !mp4FallbackRan) {
+                    result.stdoutCaptured = "video,h264\naudio,mp3\n";
+                } else {
+                    result.stdoutCaptured = "video,h264\naudio,aac\n";
+                }
+            } else if (target.find(".wav") != std::string::npos) {
+                result.stdoutCaptured = "audio,pcm_s16le\n";
             } else {
-                result.stdoutCaptured = "audio\n";
+                result.stdoutCaptured = "audio,mp3\n";
             }
             if (mode == Mode::kProbeOverCapWhileRunning ||
                 mode == Mode::kProbeOverCapOnExit) {
@@ -187,6 +195,8 @@ public:
             return result;
         }
         // Conversion: last argv item is the staged output path.
+        if (containsArg(request.argv, "libx264"))
+            mp4FallbackRan = true;
         if (mode == Mode::kConvertFail) {
             result.exitCode = 2;
             result.stderrCaptured = "convert boom";
@@ -308,6 +318,12 @@ void run() {
                   !containsArg(fake.calls[0].request.argv, "--extract-audio"),
               "mp4 downloads full video");
         if (!fake.calls.empty()) {
+            std::size_t fIndex = argIndex(fake.calls[0].request.argv, "-f");
+            check(fIndex != std::string::npos &&
+                      fIndex + 1 < fake.calls[0].request.argv.size() &&
+                      fake.calls[0].request.argv[fIndex + 1].find(
+                          "best[ext=mp4]") != std::string::npos,
+                  "mp4 format selector has an mp4/best fallback");
             std::size_t oIndex = argIndex(fake.calls[0].request.argv, "-o");
             check(oIndex != std::string::npos &&
                       oIndex + 1 < fake.calls[0].request.argv.size() &&
@@ -315,6 +331,55 @@ void run() {
                               .filename() == "input.%(ext)s",
                   "video download uses the input template");
         }
+        check(fake.calls.size() == 3,
+              "compatible mp4 needs only download+copy+probe (got " +
+                  std::to_string(fake.calls.size()) + ")");
+        if (fake.calls.size() >= 3) {
+            const auto& cv = fake.calls[1].request.argv;
+            const std::size_t vIndex = argIndex(cv, "-c:v");
+            const std::size_t aIndex = argIndex(cv, "-c:a");
+            check(vIndex != std::string::npos && vIndex + 1 < cv.size() &&
+                      cv[vIndex + 1] == "copy",
+                  "compatible mp4 video is stream-copied");
+            check(aIndex != std::string::npos && aIndex + 1 < cv.size() &&
+                      cv[aIndex + 1] == "copy",
+                  "compatible AAC audio is stream-copied, not re-encoded");
+            check(fake.calls[2].request.argv[0].find("ffprobe") !=
+                      std::string::npos,
+                  "mp4 copy result is probed");
+        }
+        fs::remove_all(outDir);
+    }
+
+    // --- mp4 fallback: if the copy result does not match H.264+AAC, the
+    // documented re-encode runs and the result is probed again.
+    {
+        FakeRunner fake;
+        fake.mode = FakeRunner::Mode::kWrongCodecs;
+        fs::path outDir = fs::temp_directory_path() / "yt2mp3-test-out";
+        fs::remove_all(outDir);
+        yt2mp3::ConversionService service(fake, makeConfig(outDir));
+        auto result = service.convert(
+            "https://www.youtube.com/watch?v=EtOWvxs0AtQ", "mp4");
+        check(result.mimeType == "video/mp4", "mp4 fallback mime type");
+        check(fake.mp4FallbackRan, "mp4 codec mismatch runs fallback");
+        check(fake.calls.size() == 5, "mp4 fallback adds convert+probe (got " +
+                                          std::to_string(fake.calls.size()) +
+                                          ")");
+        if (fake.calls.size() >= 5) {
+            const auto& copyArgv = fake.calls[1].request.argv;
+            const std::size_t aIndex = argIndex(copyArgv, "-c:a");
+            check(aIndex != std::string::npos && aIndex + 1 < copyArgv.size() &&
+                      copyArgv[aIndex + 1] == "copy",
+                  "first mp4 attempt copies audio");
+            const auto& fallbackArgv = fake.calls[3].request.argv;
+            check(containsArg(fallbackArgv, "libx264"),
+                  "fallback re-encodes video to H.264");
+            check(containsArg(fallbackArgv, "aac"),
+                  "fallback re-encodes audio to AAC");
+        }
+        check(fs::exists(outDir / "output_EtOWvxs0AtQ.mp4"),
+              "mp4 fallback publishes its verified output");
         fs::remove_all(outDir);
     }
 
@@ -606,6 +671,11 @@ void run() {
         fs::remove_all(outDir);
         yt2mp3::ConversionService service(fake, makeConfig(outDir));
         yt2mp3::JobQueue queue(service, /*maxConcurrent=*/1, /*maxQueue=*/1);
+        int startedJobs = 0;
+        queue.setStartCallback(
+            [&startedJobs](const yt2mp3::ConversionRequest&) {
+                ++startedJobs;
+            });
         auto firstRequest = yt2mp3::ConversionService::makeRequest(good, "mp3");
         auto secondRequest =
             yt2mp3::ConversionService::makeRequest(good, "wav");
@@ -630,6 +700,7 @@ void run() {
             first.get();
             second.get();
             check(true, "bounded queue runs submitted jobs");
+            check(startedJobs == 2, "start callback runs once per job");
         } catch (const std::exception& e) {
             check(false, std::string("bounded queue job failed: ") + e.what());
         }

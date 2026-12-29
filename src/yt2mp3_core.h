@@ -100,10 +100,11 @@ ConversionRequest parseConversionRequest(const std::string& url,
 // Output profiles: one per format.
 //   MP3: stereo 44.1 kHz at 192 kb/s, libmp3lame.
 //   WAV: 16-bit PCM (pcm_s16le), stereo 44.1 kHz.
-//   MP4: video stream-copied when compatible, audio AAC 192 kb/s; the
-//        audio layout is preserved from the source (channels == 0 means
-//        "do not force"). If the copy fails, the documented fallback
-//        re-encodes video to H.264 (libx264, veryfast, CRF 23).
+//   MP4: compatible H.264 video and AAC audio streams are stream-copied
+//        (both tracks stay byte-for-byte unchanged). If the copy fails or
+//        the result does not match the profile, the documented fallback
+//        re-encodes video to H.264 (libx264, veryfast, CRF 23) and audio
+//        to AAC 192 kb/s.
 struct OutputProfile {
     OutputFormat format;
     const char* container;           // "mp3" | "wav" | "mp4"
@@ -119,7 +120,8 @@ const OutputProfile& profileFor(OutputFormat format);
 // ---------------------------------------------------------------------------
 // Downloader adapter. The service talks to one small interface, so the
 // concrete tool (yt-dlp or youtube-dl) is a startup choice, not a branch
-// inside the job. Tested with yt-dlp 2024.04.09.
+// inside the job. Adapter flags are exercised against yt-dlp 2024.04.09
+// and youtube-dl 2021.12.17; see tests/downloader_compat_smoke.sh.
 // ---------------------------------------------------------------------------
 class DownloaderAdapter {
 public:
@@ -284,6 +286,12 @@ public:
     // Runs the job asynchronously. Throws Error(kBusy) when saturated.
     std::shared_future<JobResult> submit(const ConversionRequest& request);
 
+    // Invoked on a worker thread just before a job starts converting.
+    // clientTag is the request's opaque tag. Must be quick and must not
+    // call submit().
+    using StartCallback = std::function<void(const ConversionRequest&)>;
+    void setStartCallback(StartCallback callback);
+
     // Completion callback invoked on the worker thread that ran the job,
     // right after it finishes. No extra thread is created; the callback
     // runs inside the bounded pool, so it must be quick and must not call
@@ -295,6 +303,11 @@ public:
                            int errorKind, const std::string& message)>;
     void setCompletionCallback(CompletionCallback callback);
 
+    // Stops accepting jobs, fails queued jobs and joins all workers.
+    // Idempotent. The destructor calls it; it is also public so callers
+    // can drain workers before destroying state their callbacks use.
+    void shutdown();
+
     std::size_t activeCount() const;
     // Pending jobs without a reserved worker.
     std::size_t queuedCount() const;
@@ -305,7 +318,6 @@ private:
         std::promise<JobResult> promise;
     };
     void workerLoop();
-    void shutdown();
 
     ConversionService& service_;
     std::size_t maxConcurrent_;
@@ -317,6 +329,7 @@ private:
     std::vector<std::thread> workers_;
     std::size_t active_ = 0;
     bool stopping_ = false;
+    StartCallback startCallback_;
     CompletionCallback completionCallback_;
 };
 

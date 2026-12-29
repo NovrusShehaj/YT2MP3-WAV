@@ -11,8 +11,10 @@
 //     conversion
 //   - request body size is capped and the content type must be JSON
 //   - conversions run on a bounded worker pool (JobQueue), not on
-//     listener threads
-//   - completed jobs are retained for a bounded time; expired results
+//     listener threads; status reports queued -> running -> terminal
+//   - completed jobs are retained for a bounded time
+//     (YT2MP3_API_RETENTION_MS overrides the default 10 minutes), reaped
+//     on a timer and capped at 64 records at admission; expired results
 //     return 404
 //   - errors are stable JSON: {"error": {"code": ..., "message": ...}}
 //     with 400/401/404/413/415/429/500
@@ -28,10 +30,14 @@
 
 #include <poll.h>
 #include <unistd.h>
+#include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -56,8 +62,23 @@ void onSignal(int) {
 
 // --- constants ----------------------------------------------------------
 constexpr std::size_t kMaxBodyBytes = 64 * 1024;
-constexpr int kRetentionMs = 10 * 60 * 1000;  // completed jobs kept 10 min
+constexpr int kDefaultRetentionMs = 10 * 60 * 1000;  // kept 10 min
 constexpr std::size_t kMaxJobs = 64;
+
+std::int64_t retentionMsFromEnv() {
+    const char* raw = std::getenv("YT2MP3_API_RETENTION_MS");
+    if (raw == nullptr || *raw == '\0')
+        return kDefaultRetentionMs;
+    char* end = nullptr;
+    errno = 0;
+    const long long value = std::strtoll(raw, &end, 10);
+    if (errno != 0 || end == raw || *end != '\0' || value <= 0) {
+        std::cerr << "Warning: invalid YT2MP3_API_RETENTION_MS; using "
+                     "the default retention\n";
+        return kDefaultRetentionMs;
+    }
+    return static_cast<std::int64_t>(value);
+}
 
 web::json::value errorBody(const std::string& code,
                            const std::string& message) {
@@ -76,6 +97,10 @@ void replyJson(web::http::http_request& request, web::http::status_code status,
 // opaque and safe to log.
 void logEvent(const std::string& jobId, const std::string& stage,
               long long elapsedMs, int exitCode) {
+    // Serialize complete lines: accepted/running/terminal logs come from
+    // listener and worker threads and must not interleave mid-line.
+    static std::mutex logMutex;
+    std::lock_guard<std::mutex> lock(logMutex);
     std::cerr << "job=" << (jobId.empty() ? "-" : jobId) << " stage=" << stage
               << " elapsed_ms=" << elapsedMs << " exit=" << exitCode << "\n"
               << std::flush;
@@ -143,9 +168,44 @@ std::string randomId() {
 
 class JobRegistry {
 public:
-    // Creates a queued record and returns its opaque id.
+    explicit JobRegistry(std::int64_t retentionMs = kDefaultRetentionMs)
+        : retentionMs_(retentionMs > 0 ? retentionMs : kDefaultRetentionMs) {
+        sweepIntervalMs_ = retentionMs_ / 4;
+        if (sweepIntervalMs_ < 50)
+            sweepIntervalMs_ = 50;
+        if (sweepIntervalMs_ > 1000)
+            sweepIntervalMs_ = 1000;
+        reaper_ = std::thread([this] { reaperLoop(); });
+    }
+
+    ~JobRegistry() {
+        {
+            std::lock_guard<std::mutex> lock(reaperMutex_);
+            reaperStop_ = true;
+        }
+        reaperCv_.notify_all();
+        if (reaper_.joinable())
+            reaper_.join();
+    }
+
+    JobRegistry(const JobRegistry&) = delete;
+    JobRegistry& operator=(const JobRegistry&) = delete;
+
+    // Creates a queued record and returns its opaque id. Expired records
+    // are purged and the 64-record cap is enforced at admission: the
+    // oldest finished record is evicted if necessary, or the request is
+    // rejected with kBusy when no finished record can be dropped.
     std::string create(const std::string& format) {
         std::lock_guard<std::mutex> lock(mutex_);
+        expireLocked();
+        while (jobs_.size() >= kMaxJobs) {
+            if (!evictOldestFinishedLocked()) {
+                throw yt2mp3::Error(
+                    yt2mp3::ErrorKind::kBusy,
+                    "job registry is full (64 retained records); try again "
+                    "later");
+            }
+        }
         JobRecord record;
         record.id = randomId();
         record.state = JobState::kQueued;
@@ -216,24 +276,66 @@ public:
         return true;
     }
 
-    // Emits one terminal log line with the job id, stage, elapsed time
+    // Emits one structured log line with the job id, stage, elapsed time
     // and exit status (never a token or a raw URL).
-    void logTerminal(const std::string& id, const char* stage, int exitCode) {
+    void logStage(const std::string& id, const char* stage, int exitCode) {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = jobs_.find(id);
         if (it == jobs_.end())
             return;
-        logEvent(id, stage, it->second.elapsedMs, exitCode);
+        std::int64_t elapsed = it->second.elapsedMs;
+        if (it->second.finishedAtMs == 0)
+            elapsed = nowMs() - it->second.createdAtMs;
+        logEvent(id, stage, elapsed, exitCode);
     }
 
     // Drops expired completed jobs and their result files. Called from
-    // get() and on a timer; bounded retention.
+    // get(), create(), and the background reaper thread.
     void expire() {
         std::lock_guard<std::mutex> lock(mutex_);
         expireLocked();
     }
 
 private:
+    void removeResultFileLocked(JobRecord& record) {
+        if (!record.outputPath.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(record.outputPath, ec);
+            record.outputPath.clear();
+        }
+    }
+
+    void eraseRecordLocked(const std::string& id) {
+        auto it = jobs_.find(id);
+        if (it != jobs_.end()) {
+            removeResultFileLocked(it->second);
+            jobs_.erase(it);
+        }
+        order_.erase(std::remove(order_.begin(), order_.end(), id),
+                     order_.end());
+    }
+
+    bool evictOldestFinishedLocked() {
+        for (auto it = order_.begin(); it != order_.end();) {
+            auto job = jobs_.find(*it);
+            if (job == jobs_.end()) {
+                it = order_.erase(it);
+                continue;
+            }
+            const bool finished = job->second.state == JobState::kSucceeded ||
+                                  job->second.state == JobState::kFailed;
+            if (finished) {
+                const std::string id = *it;
+                it = order_.erase(it);
+                removeResultFileLocked(job->second);
+                jobs_.erase(job);
+                return true;
+            }
+            ++it;
+        }
+        return false;
+    }
+
     void expireLocked() {
         const std::int64_t now = nowMs();
         std::vector<std::string> remove;
@@ -241,42 +343,41 @@ private:
             const bool finished = record.state == JobState::kSucceeded ||
                                   record.state == JobState::kFailed;
             if (finished && record.finishedAtMs != 0 &&
-                now - record.finishedAtMs > kRetentionMs) {
+                now - record.finishedAtMs >= retentionMs_) {
                 remove.push_back(id);
             }
         }
-        for (const auto& id : remove) {
-            auto it = jobs_.find(id);
-            if (it == jobs_.end())
-                continue;
-            if (!it->second.outputPath.empty()) {
-                std::error_code ec;
-                std::filesystem::remove(it->second.outputPath, ec);
-            }
-            jobs_.erase(it);
+        for (const auto& id : remove)
+            eraseRecordLocked(id);
+        while (jobs_.size() > kMaxJobs) {
+            if (!evictOldestFinishedLocked())
+                break;
         }
-        // Bound total registry size: drop the oldest finished jobs first.
-        while (jobs_.size() > kMaxJobs && !order_.empty()) {
-            const std::string oldest = order_.front();
-            order_.erase(order_.begin());
-            auto it = jobs_.find(oldest);
-            if (it == jobs_.end())
-                continue;
-            const bool finished = it->second.state == JobState::kSucceeded ||
-                                  it->second.state == JobState::kFailed;
-            if (!finished)
-                continue;
-            if (!it->second.outputPath.empty()) {
-                std::error_code ec;
-                std::filesystem::remove(it->second.outputPath, ec);
-            }
-            jobs_.erase(it);
+    }
+
+    void reaperLoop() {
+        std::unique_lock<std::mutex> lock(reaperMutex_);
+        while (!reaperStop_) {
+            reaperCv_.wait_for(lock,
+                               std::chrono::milliseconds(sweepIntervalMs_));
+            if (reaperStop_)
+                break;
+            lock.unlock();
+            expire();
+            lock.lock();
         }
     }
 
     std::mutex mutex_;
     std::map<std::string, JobRecord> jobs_;
     std::vector<std::string> order_;
+    const std::int64_t retentionMs_;
+    std::int64_t sweepIntervalMs_ = 100;
+
+    std::thread reaper_;
+    std::mutex reaperMutex_;
+    std::condition_variable reaperCv_;
+    bool reaperStop_ = false;
 };
 
 // --- request auth ------------------------------------------------------
@@ -369,8 +470,11 @@ web::json::value jobJson(const JobRecord& record) {
          {"elapsedMs", web::json::value::number(record.elapsedMs)}});
     if (record.state == JobState::kSucceeded) {
         body["mimeType"] = web::json::value::string(record.mimeType);
-        body["bytes"] = web::json::value::number(static_cast<std::uint64_t>(
-            std::filesystem::file_size(record.outputPath)));
+        std::error_code sizeEc;
+        const std::uintmax_t bytes =
+            std::filesystem::file_size(record.outputPath, sizeEc);
+        body["bytes"] = web::json::value::number(
+            static_cast<std::uint64_t>(sizeEc ? 0 : bytes));
     } else if (record.state == JobState::kFailed) {
         body["error"] = web::json::value::object(
             {{"code", web::json::value::string(record.errorCode)},
@@ -470,7 +574,14 @@ void handleCreate(web::http::http_request request, yt2mp3::JobQueue* queue,
                       errorBody("invalid_request", e.what()));
             return;
         }
-        const std::string jobId = registry->create(format);
+        std::string jobId;
+        try {
+            jobId = registry->create(format);
+        } catch (const yt2mp3::Error& e) {
+            replyJson(request, statusFor(e.kind()),
+                      errorBody(errorCodeFor(e.kind()), e.what()));
+            return;
+        }
         conversion.clientTag = jobId;
         try {
             queue->submit(conversion);
@@ -532,6 +643,12 @@ void handleResult(web::http::http_request request, const std::string& jobId,
     }
     // The file is served with its recorded MIME type as a binary body.
     std::ifstream in(record.outputPath, std::ios::binary);
+    if (!in) {
+        replyJson(
+            request, web::http::status_codes::NotFound,
+            errorBody("result_expired", "result file is no longer available"));
+        return;
+    }
     std::string content((std::istreambuf_iterator<char>(in)),
                         std::istreambuf_iterator<char>());
     web::http::http_response response(web::http::status_codes::OK);
@@ -620,11 +737,24 @@ int main() {
     config.tools = tools;
     config.outputDirectory = std::filesystem::path(".");
     yt2mp3::ConversionService service(runner, config);
+    // Declaration order matters: the registry must outlive the queue,
+    // whose worker threads invoke the completion callback. The queue is
+    // declared after the registry so its destructor/shutdown joins those
+    // workers before the registry is destroyed. It is also shut down
+    // explicitly below.
+    JobRegistry registry(retentionMsFromEnv());
     yt2mp3::JobQueue queue(service, /*maxConcurrent=*/2, /*maxQueue=*/8);
-    JobRegistry registry;
-    // The queue calls this on the worker thread that ran the job; the
-    // job id was stored in the request's opaque client tag. No watcher
-    // threads are spawned.
+    // The queue calls these on the worker thread; the job id was stored
+    // in the request's opaque client tag. No watcher threads are spawned
+    // here (the registry owns one lightweight expiry thread).
+    queue.setStartCallback(
+        [&registry](const yt2mp3::ConversionRequest& request) {
+            const std::string& jobId = request.clientTag;
+            if (jobId.empty())
+                return;
+            registry.markRunning(jobId);
+            registry.logStage(jobId, "running", 0);
+        });
     queue.setCompletionCallback([&registry](
                                     const yt2mp3::ConversionRequest& request,
                                     bool ok, const yt2mp3::JobResult& result,
@@ -634,12 +764,12 @@ int main() {
             return;
         if (ok) {
             registry.markSucceeded(jobId, result);
-            registry.logTerminal(jobId, "succeeded", 0);
+            registry.logStage(jobId, "succeeded", 0);
         } else {
             registry.markFailed(
                 jobId, errorCodeFor(static_cast<yt2mp3::ErrorKind>(errorKind)),
                 message, 1);
-            registry.logTerminal(jobId, "failed", 1);
+            registry.logStage(jobId, "failed", 1);
         }
     });
 
@@ -672,6 +802,10 @@ int main() {
     } catch (const std::exception& e) {
         std::cerr << "Warning: listener close failed: " << e.what() << "\n";
     }
+    // Stop accepting work, fail queued jobs and join all workers while the
+    // registry is still alive; active jobs finish and log their terminal
+    // state through the completion callback.
+    queue.shutdown();
     ::close(g_stopPipe[0]);
     ::close(g_stopPipe[1]);
     std::cout << "Shutting down.\n";

@@ -90,6 +90,17 @@ if(BUILD_TESTING)
                 -DTEST_ARGS=https://www.youtube.com/watch?v=EtOWvxs0AtQ
                 -DTEST_ARG2=--format -DTEST_ARG3=ogg
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_expect.cmake)
+    # Option values that look like positional arguments must not be
+    # mistaken for the URL. With a valid URL and no tools on PATH, a
+    # correct parser reaches tool resolution (exit 3), not URL validation.
+    add_test(NAME cli_format_before_url
+        COMMAND ${CMAKE_COMMAND} -DPROGRAM=$<TARGET_FILE:yt2mp3>
+                -DEXPECTED_EXIT=3 -DEXPECTED_TEXT="no downloader found"
+                -DTEST_ARGS=--format -DTEST_ARG2=wav
+                -DTEST_ARG3=https://www.youtube.com/watch?v=EtOWvxs0AtQ
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_expect.cmake)
+    set_tests_properties(cli_format_before_url PROPERTIES
+        ENVIRONMENT "PATH=/nonexistent")
 
     # --- Real offline FFmpeg integration tests. Registered only when
     # ffmpeg and ffprobe are available; no network is used. The fixture is

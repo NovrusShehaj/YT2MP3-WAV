@@ -5,7 +5,6 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
-#include <vector>
 
 namespace {
 
@@ -31,25 +30,6 @@ void printUsage(std::ostream& out) {
            "            4 destination exists, 5 timeout.\n";
 }
 
-bool hasFlag(int argc, char** argv, const char* flag) {
-    for (int i = 1; i < argc; ++i) {
-        if (flag == std::string(argv[i]))
-            return true;
-    }
-    return false;
-}
-
-std::string optionValue(int argc, char** argv, const char* flag, bool* found) {
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (flag == std::string(argv[i])) {
-            *found = true;
-            return argv[i + 1];
-        }
-    }
-    *found = false;
-    return {};
-}
-
 int exitCodeFor(yt2mp3::ErrorKind kind) {
     switch (kind) {
         case yt2mp3::ErrorKind::kInvalidInput:
@@ -68,34 +48,44 @@ int exitCodeFor(yt2mp3::ErrorKind kind) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (hasFlag(argc, argv, "--help") || hasFlag(argc, argv, "-h")) {
-        printUsage(std::cout);
-        return 0;
+    std::string input, url, format, outputDir;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            printUsage(std::cout);
+            return 0;
+        }
+        if (arg == "--version") {
+            std::cout << "yt2mp3 0.1.0\n";
+            return 0;
+        }
+        std::string* value = nullptr;
+        if (arg == "--input")
+            value = &input;
+        else if (arg == "--url")
+            value = &url;
+        else if (arg == "--format")
+            value = &format;
+        else if (arg == "--output-dir")
+            value = &outputDir;
+        else if (!arg.empty() && arg[0] != '-' && url.empty()) {
+            url = arg;
+            continue;
+        } else {
+            std::cerr << "Error: unexpected argument " << arg << "\n";
+            return 2;
+        }
+        if (!value->empty() || i + 1 == argc || argv[i + 1][0] == '\0' ||
+            argv[i + 1][0] == '-') {
+            std::cerr << "Error: " << arg << " requires one value\n";
+            return 2;
+        }
+        *value = argv[++i];
     }
-    if (hasFlag(argc, argv, "--version")) {
-        std::cout << "yt2mp3 0.1.0\n";
-        return 0;
-    }
-
-    bool found = false;
-    std::string input = optionValue(argc, argv, "--input", &found);
-    std::string url = optionValue(argc, argv, "--url", &found);
-    std::string format = optionValue(argc, argv, "--format", &found);
     if (format.empty())
         format = "mp3";
-    std::string outputDir = optionValue(argc, argv, "--output-dir", &found);
     if (outputDir.empty())
         outputDir = ".";
-
-    if (input.empty() && url.empty()) {
-        for (int i = 1; i < argc; ++i) {
-            const std::string arg = argv[i];
-            if (!arg.empty() && arg[0] != '-') {
-                url = arg;
-                break;
-            }
-        }
-    }
     const bool isLocalInput = !input.empty();
     if (!isLocalInput && url.empty()) {
         std::cerr << "Error: a YouTube URL (positional or --url) or --input "

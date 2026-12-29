@@ -65,6 +65,19 @@ std::string fixtureDir() {
     return (fs::temp_directory_path() / "yt2mp3-fixture").string();
 }
 
+// Hash one mapped stream's packets without re-encoding, so stream-copy can
+// be distinguished from a re-encode that merely has the same codec name.
+std::string streamHash(const std::string& ffmpeg, const fs::path& file,
+                       const std::string& streamSpec) {
+    yt2mp3::PosixProcessRunner runner;
+    yt2mp3::ProcessRequest req;
+    req.argv = {ffmpeg,     "-v", "error", "-i", file.string(), "-map",
+                streamSpec, "-c", "copy",  "-f", "md5",         "-"};
+    req.timeoutMs = 30000;
+    auto result = runner.run(req);
+    return result.exitCode == 0 ? result.stdoutCaptured : std::string();
+}
+
 void run() {
     yt2mp3::ToolPaths tools = yt2mp3::resolveToolPaths();
     if (tools.ffmpeg.empty() || tools.ffprobe.empty()) {
@@ -80,6 +93,13 @@ void run() {
         failures += 1;
         return;
     }
+
+    const std::string sourceVideoHash =
+        streamHash(tools.ffmpeg, sample, "0:v:0");
+    const std::string sourceAudioHash =
+        streamHash(tools.ffmpeg, sample, "0:a:0");
+    check(!sourceVideoHash.empty(), "source video stream hash computed");
+    check(!sourceAudioHash.empty(), "source audio stream hash computed");
 
     const fs::path outDir = fs::temp_directory_path() / "yt2mp3-int-out";
     fs::remove_all(outDir);
@@ -140,9 +160,17 @@ void run() {
                                  "format_name,duration");
         check(contains(info, "codec_type=video"), "mp4 has video");
         check(contains(info, "codec_type=audio"), "mp4 has audio");
+        check(contains(info, "codec_name=h264"), "mp4 video codec is H.264");
+        check(contains(info, "codec_name=aac"), "mp4 audio codec is AAC");
         check(contains(info, "format_name=mov,mp4"), "mp4 container");
         double duration = std::atof(valueOf(info, "duration").c_str());
         check(duration > 2.5 && duration < 3.5, "mp4 duration ~3s");
+        check(streamHash(tools.ffmpeg, result.outputPath, "0:v:0") ==
+                  sourceVideoHash,
+              "mp4 compatible video stream is copied unchanged");
+        check(streamHash(tools.ffmpeg, result.outputPath, "0:a:0") ==
+                  sourceAudioHash,
+              "mp4 compatible AAC audio stream is copied unchanged");
     }
 
     // --- Negative case: a silent video with no audio track must fail

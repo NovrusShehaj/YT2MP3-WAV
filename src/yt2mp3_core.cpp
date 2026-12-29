@@ -411,14 +411,20 @@ Error fromProcessResult(const ProcessResult& result, const char* stage,
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // Downloader adapter for yt-dlp / youtube-dl. The two tools share the
-// flags used here. Tested with yt-dlp 2024.04.09; youtube-dl compatibility
-// is by flag, not exercised live.
+// flags used here. Adapter flags are exercised against yt-dlp 2024.04.09
+// and youtube-dl 2021.12.17 by tests/downloader_compat_smoke.sh. Live
+// YouTube checks are opt-in (tests/live_downloader_smoke.sh).
 // ---------------------------------------------------------------------------
 class YtDlpAdapter : public DownloaderAdapter {
 public:
-    explicit YtDlpAdapter(std::string path) : path_(std::move(path)) {}
+    explicit YtDlpAdapter(std::string path)
+        : path_(std::move(path)),
+          name_(std::filesystem::path(path_).filename().string()) {
+        if (name_.empty())
+            name_ = "downloader";
+    }
 
-    const char* name() const override { return "yt-dlp"; }
+    const char* name() const override { return name_.c_str(); }
 
     std::vector<std::string> buildArgs(
         const std::string& canonicalUrl,
@@ -439,7 +445,8 @@ public:
             argv.push_back("0");
         } else {
             argv.push_back("-f");
-            argv.push_back("bestvideo[ext=mp4]+bestaudio[ext=m4a]/mp4");
+            argv.push_back(
+                "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best");
         }
         argv.push_back("-o");
         argv.push_back(outputTemplate.string());
@@ -477,10 +484,12 @@ public:
 
 private:
     std::string path_;
+    std::string name_;
 };
 
 // Build the conversion command for a profile. MP4 has two variants: a
-// stream-copy attempt and a documented re-encode fallback.
+// stream-copy attempt (both compatible tracks copied unchanged) and a
+// documented re-encode fallback.
 std::vector<std::string> convertArgvFor(const std::string& ffmpeg,
                                         OutputFormat format,
                                         const std::filesystem::path& inputPath,
@@ -509,9 +518,10 @@ std::vector<std::string> convertArgvFor(const std::string& ffmpeg,
                         {"-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                          "-c:a", "aac", "-b:a", "192k"});
         } else {
-            // Preferred path: stream-copy compatible tracks.
-            argv.insert(argv.end(),
-                        {"-c:v", "copy", "-c:a", "aac", "-b:a", "192k"});
+            // Preferred path: stream-copy both tracks unchanged. The
+            // staged file is probed below; if the result is not
+            // H.264+AAC the fallback re-encodes it.
+            argv.insert(argv.end(), {"-c:v", "copy", "-c:a", "copy"});
         }
     }
     argv.push_back(stagedPath.string());
@@ -520,14 +530,21 @@ std::vector<std::string> convertArgvFor(const std::string& ffmpeg,
 
 std::vector<std::string> probeArgv(const std::string& ffprobe,
                                    const std::filesystem::path& file) {
-    return {
-        ffprobe, "-v",      "error",      "-show_entries", "stream=codec_type",
-        "-of",   "csv=p=0", file.string()};
+    return {ffprobe,
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name",
+            "-of",
+            "csv=p=0",
+            file.string()};
 }
 
 struct StreamSummary {
     bool hasAudio = false;
     bool hasVideo = false;
+    std::string audioCodec;
+    std::string videoCodec;
 };
 
 StreamSummary summarizeStreams(const std::string& probeOutput) {
@@ -537,14 +554,39 @@ StreamSummary summarizeStreams(const std::string& probeOutput) {
         std::size_t nl = probeOutput.find('\n', start);
         std::string line = probeOutput.substr(
             start, nl == std::string::npos ? std::string::npos : nl - start);
-        // ffprobe csv=p=0 prints one codec_type per line; trim '\r'.
+        // ffprobe csv=p=0 prints one line per stream containing the
+        // codec_name and codec_type fields. ffprobe emits them in its own
+        // field order (codec_name first in practice), so identify the type
+        // by value instead of relying on column order.
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
             line.pop_back();
         }
-        if (line == "audio")
+        std::string type;
+        std::string codec;
+        std::size_t fieldStart = 0;
+        while (fieldStart <= line.size()) {
+            const std::size_t comma = line.find(',', fieldStart);
+            const std::string field = line.substr(
+                fieldStart, comma == std::string::npos ? std::string::npos
+                                                       : comma - fieldStart);
+            if (field == "audio" || field == "video" || field == "subtitle" ||
+                field == "data" || field == "attachment") {
+                type = field;
+            } else if (!field.empty()) {
+                codec = field;
+            }
+            if (comma == std::string::npos)
+                break;
+            fieldStart = comma + 1;
+        }
+        if (type == "audio") {
             summary.hasAudio = true;
-        if (line == "video")
+            summary.audioCodec = codec;
+        }
+        if (type == "video") {
             summary.hasVideo = true;
+            summary.videoCodec = codec;
+        }
         if (nl == std::string::npos)
             break;
         start = nl + 1;
@@ -552,14 +594,16 @@ StreamSummary summarizeStreams(const std::string& probeOutput) {
     return summary;
 }
 
-bool hasRequiredStreams(const std::string& probeOutput, OutputFormat format) {
-    StreamSummary summary = summarizeStreams(probeOutput);
-    switch (format) {
-        case OutputFormat::kMp3:
-        case OutputFormat::kWav:
-            return summary.hasAudio && !summary.hasVideo;
-        case OutputFormat::kMp4:
-            return summary.hasAudio && summary.hasVideo;
+bool streamsMatchProfile(const StreamSummary& summary, OutputFormat format) {
+    const OutputProfile& profile = profileFor(format);
+    if (format == OutputFormat::kMp3 || format == OutputFormat::kWav) {
+        return summary.hasAudio && !summary.hasVideo &&
+               summary.audioCodec == profile.audioCodec;
+    }
+    if (format == OutputFormat::kMp4) {
+        return summary.hasAudio && summary.hasVideo &&
+               summary.audioCodec == profile.audioCodec &&
+               summary.videoCodec == profile.videoCodec;
     }
     return false;
 }
@@ -588,6 +632,34 @@ std::string missingStreamsMessage(const std::string& probeOutput,
         missing = "required streams";
     return "converted file is missing required streams for " +
            std::string(formatExtension(format)) + ": missing " + missing;
+}
+
+// Verification failure text: missing streams are named explicitly, and a
+// present-but-incompatible codec is reported with expected/actual values.
+std::string verificationMessage(const std::string& probeOutput,
+                                OutputFormat format) {
+    const StreamSummary summary = summarizeStreams(probeOutput);
+    const OutputProfile& profile = profileFor(format);
+    if ((format == OutputFormat::kMp3 || format == OutputFormat::kWav) &&
+        (!summary.hasAudio || summary.hasVideo)) {
+        return missingStreamsMessage(probeOutput, format);
+    }
+    if (format == OutputFormat::kMp4 &&
+        (!summary.hasAudio || !summary.hasVideo)) {
+        return missingStreamsMessage(probeOutput, format);
+    }
+    return "converted file has incompatible codecs for " +
+           std::string(formatExtension(format)) +
+           ": expected audio=" + profile.audioCodec +
+           (format == OutputFormat::kMp4
+                ? std::string(", video=") + profile.videoCodec
+                : std::string()) +
+           ", got audio=" +
+           (summary.audioCodec.empty() ? "(missing)" : summary.audioCodec) +
+           (format == OutputFormat::kMp4
+                ? ", video=" + (summary.videoCodec.empty() ? "(missing)"
+                                                           : summary.videoCodec)
+                : std::string());
 }
 
 }  // namespace
@@ -781,8 +853,10 @@ JobResult ConversionService::convert(const ConversionRequest& request) {
         }
     }
 
-    // Run the conversion for the profile. MP4 tries stream copy first and
-    // falls back to a documented re-encode when the copy fails.
+    // Run the conversion for the profile. MP4 tries a full stream copy
+    // first (compatible tracks stay byte-for-byte unchanged) and falls
+    // back to the documented re-encode when the copy fails or the probed
+    // result does not match the profile.
     auto runConvert = [&](bool mp4Fallback) -> ProcessResult {
         ProcessRequest convertReq;
         convertReq.argv = convertArgvFor(config_.tools.ffmpeg, format,
@@ -793,58 +867,73 @@ JobResult ConversionService::convert(const ConversionRequest& request) {
         convertReq.onProgress = workspaceWithinCap;
         return runner_.run(convertReq);
     };
-    ProcessResult conversion = runConvert(false);
-    if (conversion.aborted) {
-        throw capExceeded();
-    }
-    if (format == OutputFormat::kMp4 && !conversion.spawnFailed &&
-        !conversion.timedOut && conversion.exitCode != 0) {
-        // Copy attempt failed (incompatible codecs): use the fallback.
-        conversion = runConvert(true);
-        if (conversion.aborted) {
-            throw capExceeded();
-        }
-    }
-    if (conversion.spawnFailed || conversion.timedOut ||
-        conversion.exitCode != 0) {
-        throw fromProcessResult(conversion, "convert", config_.tools.ffmpeg);
-    }
-    if (!std::filesystem::is_regular_file(stagedPath)) {
-        throw Error(ErrorKind::kToolFailed,
-                    "conversion finished but produced no output file");
-    }
-    if (!workspaceWithinCap()) {
-        throw capExceeded();
-    }
-
-    // Verify the staged file before it can be published. Verification is
-    // mandatory: the constructor already rejected a missing ffprobe, and
-    // a probe error or a stream mismatch is fatal. Nothing publishes
-    // without a successful stream check. The error names the streams that
-    // are actually missing.
-    if (config_.tools.ffprobe.empty()) {
-        throw Error(
-            ErrorKind::kToolMissing,
-            "ffprobe not found on PATH (required for stream verification)");
-    }
-    {
+    auto runProbe = [&]() -> ProcessResult {
         ProcessRequest probeReq;
         probeReq.argv = probeArgv(config_.tools.ffprobe, stagedPath);
         probeReq.timeoutMs = 30000;
         probeReq.workingDirectory = workspace.path().string();
         probeReq.diagnosticsDirectory = diagnosticsDir;
         probeReq.onProgress = workspaceWithinCap;
-        ProcessResult probe = runner_.run(probeReq);
-        if (probe.aborted || !workspaceWithinCap()) {
+        return runner_.run(probeReq);
+    };
+    auto checkConversion = [&](const ProcessResult& conversion) {
+        if (conversion.aborted)
             throw capExceeded();
+        if (conversion.spawnFailed || conversion.timedOut ||
+            conversion.exitCode != 0) {
+            throw fromProcessResult(conversion, "convert",
+                                    config_.tools.ffmpeg);
         }
+        if (!std::filesystem::is_regular_file(stagedPath)) {
+            throw Error(ErrorKind::kToolFailed,
+                        "conversion finished but produced no output file");
+        }
+        if (!workspaceWithinCap())
+            throw capExceeded();
+    };
+    auto checkProbe = [&](const ProcessResult& probe) {
+        if (probe.aborted || !workspaceWithinCap())
+            throw capExceeded();
         if (probe.spawnFailed || probe.timedOut || probe.exitCode != 0) {
             throw fromProcessResult(probe, "probe", config_.tools.ffprobe);
         }
-        if (!hasRequiredStreams(probe.stdoutCaptured, format)) {
-            throw Error(ErrorKind::kToolFailed,
-                        missingStreamsMessage(probe.stdoutCaptured, format));
-        }
+    };
+
+    ProcessResult conversion = runConvert(false);
+    if (conversion.aborted) {
+        throw capExceeded();
+    }
+    bool usedFallback = false;
+    if (format == OutputFormat::kMp4 && !conversion.spawnFailed &&
+        !conversion.timedOut && conversion.exitCode != 0) {
+        // Copy attempt failed (incompatible codecs): use the fallback.
+        conversion = runConvert(true);
+        usedFallback = true;
+    }
+    checkConversion(conversion);
+
+    // Verify the staged file before it can be published. Verification is
+    // mandatory: the constructor already rejected a missing ffprobe, and
+    // a probe error, missing stream or wrong codec is fatal. For MP4, a
+    // copy attempt whose output does not match H.264+AAC gets one re-encode
+    // fallback and is probed again.
+    if (config_.tools.ffprobe.empty()) {
+        throw Error(
+            ErrorKind::kToolMissing,
+            "ffprobe not found on PATH (required for stream verification)");
+    }
+    ProcessResult probe = runProbe();
+    checkProbe(probe);
+    if (format == OutputFormat::kMp4 && !usedFallback &&
+        !streamsMatchProfile(summarizeStreams(probe.stdoutCaptured), format)) {
+        conversion = runConvert(true);
+        checkConversion(conversion);
+        probe = runProbe();
+        checkProbe(probe);
+    }
+    if (!streamsMatchProfile(summarizeStreams(probe.stdoutCaptured), format)) {
+        throw Error(ErrorKind::kToolFailed,
+                    verificationMessage(probe.stdoutCaptured, format));
     }
 
     // Publish atomically with link(2): the hard link fails with EEXIST if
@@ -942,6 +1031,11 @@ std::size_t JobQueue::queuedCount() const {
     return queue_.size() - std::min(queue_.size(), availableWorkers);
 }
 
+void JobQueue::setStartCallback(StartCallback callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    startCallback_ = std::move(callback);
+}
+
 void JobQueue::setCompletionCallback(CompletionCallback callback) {
     std::lock_guard<std::mutex> lock(mutex_);
     completionCallback_ = std::move(callback);
@@ -981,6 +1075,16 @@ void JobQueue::workerLoop() {
             pending = queue_.front();
             queue_.pop_front();
             ++active_;
+        }
+        {
+            StartCallback startCallback;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                startCallback = startCallback_;
+            }
+            if (startCallback) {
+                startCallback(pending->request);
+            }
         }
         bool ok = true;
         JobResult result;

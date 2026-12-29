@@ -10,11 +10,15 @@ info:
       The token is YT2MP3_API_TOKEN, or a random token printed at startup.
     - Conversions are started only by `POST /v1/conversions`; GET never
       launches a conversion (405 on GET /v1/conversions).
-    - Jobs run on a bounded worker pool (2 concurrent, 8 queued). A
-      saturated queue answers 429.
+    - Jobs run on a bounded worker pool (2 concurrent, 8 queued) and
+      transition queued -> running -> succeeded/failed. A saturated queue
+      answers 429.
     - Request bodies are limited to 64 KiB and must be application/json.
-    - Completed jobs and their result files are retained for 10 minutes,
-      then expire (404).
+    - Completed jobs and their result files are retained for 10 minutes by
+      default (override with YT2MP3_API_RETENTION_MS) and expired by a
+      background sweep, then answer 404. At most 64 job records are kept;
+      the oldest finished record is evicted at admission, and 429 is
+      returned if no finished record can be evicted.
     - Errors are stable JSON: `{"error": {"code": "...", "message": "..."}}`.
 servers:
   - url: http://127.0.0.1:8080
@@ -73,7 +77,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '429':
-          description: The bounded queue is full.
+          description: The bounded queue is full or the job registry cannot free a slot.
           content:
             application/json:
               schema:
