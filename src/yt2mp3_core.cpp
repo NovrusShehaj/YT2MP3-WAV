@@ -610,7 +610,11 @@ JobResult ConversionService::convert(const ConversionRequest& request) {
         probeReq.timeoutMs = 30000;
         probeReq.workingDirectory = workspace.path().string();
         probeReq.diagnosticsDirectory = diagnosticsDir;
+        probeReq.onProgress = workspaceWithinCap;
         ProcessResult probe = runner_.run(probeReq);
+        if (probe.aborted || !workspaceWithinCap()) {
+            throw capExceeded();
+        }
         if (probe.spawnFailed || probe.timedOut || probe.exitCode != 0) {
             throw fromProcessResult(probe, "probe", config_.tools.ffprobe);
         }
@@ -708,7 +712,8 @@ std::size_t JobQueue::activeCount() const {
 
 std::size_t JobQueue::queuedCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return queue_.size();
+    const std::size_t availableWorkers = maxConcurrent_ - active_;
+    return queue_.size() - std::min(queue_.size(), availableWorkers);
 }
 
 std::shared_future<JobResult> JobQueue::submit(const ConversionRequest& request) {
@@ -717,8 +722,13 @@ std::shared_future<JobResult> JobQueue::submit(const ConversionRequest& request)
     std::shared_future<JobResult> future = pending->promise.get_future().share();
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        // Saturation: every worker is busy and the waiting room is full.
-        if (stopping_ || (active_ >= maxConcurrent_ && queue_.size() >= maxQueue_)) {
+        // Pending jobs reserve available workers immediately. Only jobs
+        // beyond those reservations use a waiting slot.
+        const std::size_t availableWorkers = maxConcurrent_ - active_;
+        const std::size_t pendingJobs = queue_.size();
+        if (stopping_ ||
+            (pendingJobs >= availableWorkers &&
+             pendingJobs - availableWorkers >= maxQueue_)) {
             throw Error(ErrorKind::kBusy,
                         "conversion queue is full; try again later");
         }

@@ -70,9 +70,12 @@ public:
         kWrongStreams,  // probe reports no audio
         kProbeFail,     // probe exits 1 (verification must be fatal)
         kOversized,     // download writes more than the workspace cap
+        kProbeOverCapWhileRunning,
+        kProbeOverCapOnExit,
     };
     Mode mode = Mode::kSucceed;
     std::vector<RecordedCall> calls;
+    bool probeAborted = false;
 
     // Optional gate: when closed, run() blocks until openGate() is
     // called, letting a test observe the queue while a job is in flight.
@@ -125,6 +128,17 @@ public:
                 result.stdoutCaptured = "video\naudio\n";
             } else {
                 result.stdoutCaptured = "audio\n";
+            }
+            if (mode == Mode::kProbeOverCapWhileRunning ||
+                mode == Mode::kProbeOverCapOnExit) {
+                writeFile(request.diagnosticsDirectory / "stderr.log",
+                          std::string(4096, 'x'));
+                if (mode == Mode::kProbeOverCapWhileRunning &&
+                    request.onProgress && !request.onProgress()) {
+                    probeAborted = true;
+                    result.aborted = true;
+                    result.exitCode = 128 + 15;
+                }
             }
             return result;
         }
@@ -533,9 +547,33 @@ void run() {
             }
         }
         check(hasDiagnosticsDir, "service passes a diagnostics directory");
-        check(!fs::exists(outDir / "output_EtOWvxs0AtQ.mp3") ||
-                  fs::exists(outDir / "output_EtOWvxs0AtQ.mp3"),
-              "diagnostics test sanity");
+        check(fs::exists(outDir / "output_EtOWvxs0AtQ.mp3"),
+              "conversion with workspace diagnostics publishes");
+        fs::remove_all(outDir);
+    }
+
+    // A probe can exceed the cap while running or exit between polls.
+    for (auto mode : {FakeRunner::Mode::kProbeOverCapWhileRunning,
+                      FakeRunner::Mode::kProbeOverCapOnExit}) {
+        FakeRunner fake;
+        fake.mode = mode;
+        auto outDir = fs::temp_directory_path() / "yt2mp3-test-probe-cap";
+        fs::remove_all(outDir);
+        auto config = makeConfig(outDir);
+        config.maxWorkspaceBytes = 1024;
+        yt2mp3::ConversionService service(fake, config);
+        try {
+            service.convert(good, "mp3");
+            check(false, "oversized probe diagnostics prevent publishing");
+        } catch (const yt2mp3::Error& e) {
+            check(e.kind() == yt2mp3::ErrorKind::kToolFailed &&
+                      e.message().find("workspace size limit") != std::string::npos,
+                  "oversized probe diagnostics report the workspace limit");
+        }
+        check(fake.calls.size() == 3, "workspace cap test reaches the probe");
+        check(fake.probeAborted == (mode == FakeRunner::Mode::kProbeOverCapWhileRunning),
+              "running probe is cancelled by the workspace limit");
+        check(fs::is_empty(outDir), "over-cap probe leaves no output or workspace");
         fs::remove_all(outDir);
     }
 
@@ -572,6 +610,42 @@ void run() {
             check(true, "bounded queue runs submitted jobs");
         } catch (const std::exception& e) {
             check(false, std::string("bounded queue job failed: ") + e.what());
+        }
+        fs::remove_all(outDir);
+    }
+
+    // Work submitted before the workers pick up their first jobs already
+    // occupies capacity. Hold all admitted work until the burst is over.
+    for (std::size_t waitingSlots : {0u, 8u}) {
+        FakeRunner fake;
+        fake.closeGate();
+        auto outDir = fs::temp_directory_path() / "yt2mp3-test-queue-burst";
+        fs::remove_all(outDir);
+        yt2mp3::ConversionService service(fake, makeConfig(outDir));
+        constexpr std::size_t workers = 2;
+        const std::size_t capacity = workers + waitingSlots;
+        std::vector<std::shared_future<yt2mp3::JobResult>> accepted;
+        {
+            yt2mp3::JobQueue queue(service, workers, waitingSlots);
+            for (std::size_t i = 0; i < 32; ++i) {
+                const auto request = yt2mp3::ConversionService::makeRequest(
+                    "https://youtu.be/abcdefgh" + std::to_string(100 + i),
+                    "mp3");
+                try {
+                    accepted.push_back(queue.submit(request));
+                } catch (const yt2mp3::Error& e) {
+                    check(e.kind() == yt2mp3::ErrorKind::kBusy,
+                          "burst saturation reports kBusy");
+                }
+            }
+            check(accepted.size() == capacity,
+                  "startup burst accepts exactly the configured capacity");
+            check(queue.queuedCount() <= waitingSlots,
+                  "waiting count excludes jobs reserved for available workers");
+            fake.openGate();
+            for (auto& job : accepted) {
+                check(fs::exists(job.get().outputPath), "admitted job publishes");
+            }
         }
         fs::remove_all(outDir);
     }

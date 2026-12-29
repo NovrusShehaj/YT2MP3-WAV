@@ -202,8 +202,8 @@ private:
 // ---------------------------------------------------------------------------
 // Bounded worker queue. Conversions run on a fixed pool of worker threads;
 // at most maxConcurrent jobs run at once and up to maxQueue more wait.
-// submit() throws Error(kBusy) when both limits are reached. The API
-// handler enqueues and returns; it never converts on a listener thread.
+// A submitted job reserves an available worker or takes a waiting slot.
+// submit() throws Error(kBusy) when both types of slot are occupied.
 // ---------------------------------------------------------------------------
 class JobQueue {
 public:
@@ -218,6 +218,7 @@ public:
     std::shared_future<JobResult> submit(const ConversionRequest& request);
 
     std::size_t activeCount() const;
+    // Pending jobs without a reserved worker.
     std::size_t queuedCount() const;
 
 private:
