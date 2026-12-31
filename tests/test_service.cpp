@@ -5,8 +5,10 @@
 #include "yt2mp3_core.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -747,6 +749,49 @@ void run() {
             }
         }
         fs::remove_all(outDir);
+    }
+
+    // directorySize must not add file_size's error sentinel
+    // (uintmax_t(-1)) when a file disappears between is_regular_file and
+    // file_size.
+    {
+        fs::path dir = fs::temp_directory_path() / "yt2mp3-test-dirsize";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        writeFile(dir / "a.bin", std::string(10, 'a'));
+        writeFile(dir / "b.bin", std::string(20, 'b'));
+        fs::create_directories(dir / "sub");
+        writeFile(dir / "sub" / "c.bin", std::string(5, 'c'));
+        check(yt2mp3::directorySize(dir) == 35,
+              "directorySize sums regular files and skips directories");
+
+        fs::path racing = dir / "race.bin";
+        writeFile(racing, std::string(1, 'x'));
+        std::atomic<bool> stop{false};
+        std::thread mutator([&] {
+            fs::path alt = dir / "race.bin.tmp";
+            while (!stop.load()) {
+                std::error_code rec;
+                fs::rename(racing, alt, rec);
+                fs::rename(alt, racing, rec);
+            }
+        });
+        bool sawSentinel = false;
+        std::uintmax_t maxSeen = 0;
+        for (int i = 0; i < 8000; ++i) {
+            std::uintmax_t size = yt2mp3::directorySize(dir);
+            if (size == static_cast<std::uintmax_t>(-1) || size > 1000000)
+                sawSentinel = true;
+            if (size > maxSeen)
+                maxSeen = size;
+        }
+        stop.store(true);
+        mutator.join();
+        check(!sawSentinel,
+              "directorySize skips disappearing files instead of adding "
+              "uintmax_t(-1)");
+        check(maxSeen < 1000, "directorySize stays small during a rename race");
+        fs::remove_all(dir);
     }
 }
 

@@ -151,13 +151,15 @@ struct ProcessRequest {
     std::vector<std::string> argv;  // argv[0] is the executable path
     bool stdinDevNull = true;
     std::int64_t timeoutMs = 120000;
+    // Caps both the in-memory capture and on-disk copies of child
+    // stdout/stderr. The runner drains pipes during execution so extra
+    // output is discarded instead of growing unbounded temp files.
     std::size_t maxCapturedBytes = 65536;
     std::string workingDirectory;  // empty = inherit
-    // Where the runner writes the child's stdout/stderr. When set, the
-    // diagnostic files live inside the job workspace, so they are covered
-    // by the workspace size cap and removed with the workspace. When
-    // empty, the runner uses its own private temp files and deletes them
-    // before returning (including on spawn failure).
+    // Optional directory for a capped copy of the child's stdout/stderr
+    // after the process exits (stdout.log / stderr.log). When set (the
+    // service points it at the job workspace) those files are removed
+    // with the workspace. When empty, nothing is written to disk.
     std::filesystem::path diagnosticsDirectory;
     // Invoked from the runner's wait loop while the child is alive. The
     // service uses it to abort a job whose workspace is growing past the
@@ -199,6 +201,11 @@ struct ToolPaths {
 };
 
 ToolPaths resolveToolPaths();
+
+// Sum of regular-file sizes under dir. Files that disappear or fail to
+// size between directory iteration and stat are skipped rather than
+// counted as std::uintmax_t(-1).
+std::uintmax_t directorySize(const std::filesystem::path& dir);
 
 // ---------------------------------------------------------------------------
 // Conversion service. Owns the whole job lifecycle:

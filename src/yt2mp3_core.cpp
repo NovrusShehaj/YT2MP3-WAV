@@ -257,17 +257,25 @@ std::filesystem::path findOnPath(const std::string& name) {
         std::string dir = pathEnvStr.substr(start, colon == std::string::npos
                                                        ? std::string::npos
                                                        : colon - start);
-        if (!dir.empty()) {
-            std::filesystem::path candidate = std::filesystem::path(dir) / name;
-            std::error_code ec;
-            if (std::filesystem::is_regular_file(candidate, ec)) {
+        if (dir.empty())
+            dir = ".";
+        std::filesystem::path candidate = std::filesystem::path(dir) / name;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
 #if defined(__unix__) || defined(__APPLE__)
-                if (::access(candidate.c_str(), X_OK) == 0)
-                    return candidate;
-#else
-                return candidate;
-#endif
+            if (::access(candidate.c_str(), X_OK) != 0) {
+                if (colon == std::string::npos)
+                    break;
+                start = colon + 1;
+                continue;
             }
+#endif
+            // Child processes chdir into a private workspace, so a
+            // relative PATH entry would be unusable at spawn time.
+            std::error_code absEc;
+            std::filesystem::path absolute =
+                std::filesystem::absolute(candidate, absEc);
+            return absEc ? candidate : absolute;
         }
         if (colon == std::string::npos)
             break;
@@ -361,6 +369,8 @@ private:
     bool created_ = false;
 };
 
+}  // namespace
+
 std::uintmax_t directorySize(const std::filesystem::path& dir) {
     std::error_code ec;
     std::uintmax_t total = 0;
@@ -368,12 +378,18 @@ std::uintmax_t directorySize(const std::filesystem::path& dir) {
          !ec && it != std::filesystem::recursive_directory_iterator();
          it.increment(ec)) {
         std::error_code fileEc;
-        if (it->is_regular_file(fileEc) && !fileEc) {
-            total += std::filesystem::file_size(it->path(), fileEc);
-        }
+        if (!it->is_regular_file(fileEc) || fileEc)
+            continue;
+        const std::uintmax_t size =
+            std::filesystem::file_size(it->path(), fileEc);
+        if (fileEc)
+            continue;
+        total += size;
     }
     return total;
 }
+
+namespace {
 
 std::string firstDiagnostic(const std::string& text, std::size_t limit) {
     std::string tail =
