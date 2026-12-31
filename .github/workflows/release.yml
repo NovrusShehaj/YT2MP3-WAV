@@ -1,0 +1,147 @@
+name: Release
+
+"on":
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+          - os: macos-latest
+            platform: macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify runner architecture
+        run: |
+          set -eu
+          if [ "${{ matrix.platform }}" = "linux-x86_64" ]; then
+            test "$(uname -m)" = "x86_64"
+          else
+            test "$(uname -m)" = "arm64"
+          fi
+
+      - name: Install build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ ffmpeg python3-yaml
+
+      - name: Install build dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install cmake ninja ffmpeg
+          python3 -m pip install --break-system-packages pyyaml \
+            || python3 -m pip install pyyaml
+
+      - name: Verify tag matches project version
+        run: |
+          set -eu
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PROJECT_VERSION="$(sed -n 's/^project(yt2mp3 .* VERSION \([^)]*\)).*/\1/p' CMakeLists.txt)"
+          echo "tag=$TAG_VERSION project=$PROJECT_VERSION"
+          test -n "$PROJECT_VERSION"
+          test "$TAG_VERSION" = "$PROJECT_VERSION"
+
+      - name: Configure
+        run: >
+          cmake -S . -B build-release -G Ninja
+          -DBUILD_API=OFF
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_FLAGS="-Wall -Wextra"
+
+      - name: Build
+        run: cmake --build build-release -j 4
+
+      - name: Test
+        run: ctest --test-dir build-release --output-on-failure --no-tests=error
+
+      - name: Package CLI archive
+        run: |
+          set -eu
+          PKG="yt2mp3-${GITHUB_REF_NAME}-${{ matrix.platform }}"
+          mkdir -p "$PKG"
+          cmake --install build-release --prefix "$PKG"
+          cp README.md LICENSE CHANGELOG.md "$PKG/"
+          mkdir -p "$PKG/docs"
+          cp docs/openapi.yaml docs/downloader-compatibility.md "$PKG/docs/"
+          "./$PKG/bin/yt2mp3" --version
+          tar -czf "${PKG}.tar.gz" "$PKG"
+          tar -tzf "${PKG}.tar.gz" >/dev/null
+
+      - name: Upload CLI archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: yt2mp3-*-${{ matrix.platform }}.tar.gz
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download CLI archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          set -eu
+          cd dist
+          ls -lh
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Extract release notes
+        run: |
+          python3 - "${GITHUB_REF_NAME#v}" <<'PY' > release-notes.md
+          import pathlib
+          import sys
+
+          version = sys.argv[1]
+          heading = f"## [{version}]"
+          notes = []
+          capture = False
+          for line in pathlib.Path("CHANGELOG.md").read_text().splitlines():
+              if line.startswith(heading):
+                  capture = True
+                  continue
+              if capture and line.startswith("## ["):
+                  break
+              if capture:
+                  notes.append(line)
+          text = "\n".join(notes).strip()
+          print(text or f"Release {version}")
+          PY
+
+      - name: Create or update GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "YT2MP3-WAV ${TAG}" \
+              --notes-file release-notes.md
+          else
+            gh release create "$TAG" dist/* \
+              --title "YT2MP3-WAV ${TAG}" \
+              --notes-file release-notes.md
+          fi

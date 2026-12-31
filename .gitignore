@@ -1,0 +1,25 @@
+# Build trees and generated binaries.
+/build/
+/build-*/
+/cmake-build-*/
+/yt2mp3
+/yt2mp3-API
+*.o
+*.a
+
+# Generated media from local runs.
+MKV/
+MP3/
+MP4/
+*.mp3
+*.mp4
+*.wav
+*.mkv
+
+# Python bytecode from local checks.
+__pycache__/
+*.pyc
+
+# OS and local tooling noise.
+.DS_Store
+/.perch/

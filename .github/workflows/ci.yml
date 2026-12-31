@@ -1,0 +1,166 @@
+name: CI
+
+"on":
+  push:
+    branches: [main, "p0/**", "p1/**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  formatting:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang-format
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-format
+
+      - name: Check C++ formatting
+        run: |
+          find src tests -type f \( -name '*.cpp' -o -name '*.h' \) \
+            -print0 | sort -z | xargs -0 clang-format --dry-run --Werror
+
+      - name: Check shell syntax
+        run: |
+          for f in tests/*.sh; do
+            sh -n "$f"
+          done
+
+      - name: Check Python syntax
+        run: python3 -m py_compile tests/openapi_check.py
+
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        api: ["OFF", "ON"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ ffmpeg python3-yaml
+          if [ "${{ matrix.api }}" = "ON" ]; then
+            sudo apt-get install -y --no-install-recommends \
+              libcpprest-dev libboost-system-dev libssl-dev
+          fi
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DBUILD_API=${{ matrix.api }}
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CXX_FLAGS="-Wall -Wextra"
+
+      - name: Build
+        run: cmake --build build -j 4
+
+      - name: Test (fail on empty suite)
+        run: |
+          ctest --test-dir build --output-on-failure --no-tests=error
+
+      - name: OpenAPI contract check
+        run: python3 tests/openapi_check.py docs/openapi.yaml
+
+      - name: HTTP lifecycle test (API build only)
+        if: matrix.api == 'ON'
+        run: sh tests/http_lifecycle_test.sh "$PWD/build/yt2mp3-API" 18100
+
+  linux-asan:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - api: "OFF"
+            sanitizers: "address,undefined"
+          - api: "ON"
+            # API build is ASan-only: cpprestsdk's headers trip UBSan's
+            # vptr check inside its own inline code, while ASan is what
+            # catches API shutdown lifetime bugs.
+            sanitizers: "address"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ ffmpeg python3-yaml
+          if [ "${{ matrix.api }}" = "ON" ]; then
+            sudo apt-get install -y --no-install-recommends \
+              libcpprest-dev libboost-system-dev libssl-dev
+          fi
+      - name: Configure (ASan + UBSan)
+        run: >
+          cmake -S . -B build-asan -G Ninja
+          -DBUILD_API=${{ matrix.api }}
+          -DCMAKE_BUILD_TYPE=Debug
+          -DCMAKE_CXX_FLAGS="-fsanitize=${{ matrix.sanitizers }} -fno-omit-frame-pointer -Wall -Wextra"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=${{ matrix.sanitizers }}"
+      - name: Build
+        run: cmake --build build-asan -j 4
+      - name: Test under sanitizers
+        env:
+          ASAN_OPTIONS: detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-asan --output-on-failure --no-tests=error
+
+  macos:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        api: ["OFF", "ON"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          brew install cmake ninja ffmpeg
+          if [ "${{ matrix.api }}" = "ON" ]; then
+            brew install cpprestsdk boost
+          fi
+      - name: Install Python test dependency
+        run: |
+          python3 -m pip install --break-system-packages pyyaml \
+            || python3 -m pip install pyyaml
+      - name: Configure
+        run: |
+          if [ "${{ matrix.api }}" = "ON" ]; then
+            OPENSSL_PREFIX=""
+            for formula in openssl@4 openssl@3 openssl; do
+              if brew list --versions "$formula" >/dev/null 2>&1; then
+                OPENSSL_PREFIX="$(brew --prefix "$formula")"
+                break
+              fi
+            done
+            if [ -z "$OPENSSL_PREFIX" ]; then
+              echo "No Homebrew OpenSSL installation found" >&2
+              exit 1
+            fi
+            cmake -S . -B build -G Ninja \
+              -DBUILD_API=ON \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CXX_FLAGS="-Wall -Wextra" \
+              -DCMAKE_PREFIX_PATH="$(brew --prefix);$OPENSSL_PREFIX" \
+              -DOPENSSL_ROOT_DIR="$OPENSSL_PREFIX"
+          else
+            cmake -S . -B build -G Ninja \
+              -DBUILD_API=OFF \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_CXX_FLAGS="-Wall -Wextra" \
+              -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+          fi
+      - name: Build
+        run: cmake --build build -j 4
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --no-tests=error
+      - name: OpenAPI contract check
+        run: python3 tests/openapi_check.py docs/openapi.yaml
+      - name: HTTP lifecycle test (API build only)
+        if: matrix.api == 'ON'
+        run: sh tests/http_lifecycle_test.sh "$PWD/build/yt2mp3-API" 18100

@@ -1,0 +1,226 @@
+openapi: 3.0.3
+info:
+  title: YT2MP3-WAV loopback conversion API
+  version: 0.2.0
+  description: |
+    Loopback-only HTTP API for converting YouTube URLs to mp3, mp4 or wav.
+
+    - Binds 127.0.0.1 only.
+    - Every request needs `Authorization: Bearer <token>` (401 otherwise).
+      The token is YT2MP3_API_TOKEN, or a random token printed at startup.
+    - Conversions are started only by `POST /v1/conversions`; GET never
+      launches a conversion (405 on GET /v1/conversions).
+    - Jobs run on a bounded worker pool (2 concurrent, 8 queued) and
+      transition queued -> running -> succeeded/failed. A saturated queue
+      answers 429.
+    - Request bodies are limited to 64 KiB and must be application/json.
+    - Completed jobs and their result files are retained for 10 minutes by
+      default (override with YT2MP3_API_RETENTION_MS) and expired by a
+      background sweep, then answer 404. At most 64 job records are kept;
+      the oldest finished record is evicted at admission, and 429 is
+      returned if no finished record can be evicted.
+    - Errors are stable JSON: `{"error": {"code": "...", "message": "..."}}`.
+servers:
+  - url: http://127.0.0.1:8080
+security:
+  - bearerAuth: []
+paths:
+  /v1/conversions:
+    post:
+      summary: Start a conversion
+      operationId: createConversion
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConversionRequest'
+            example:
+              url: https://www.youtube.com/watch?v=EtOWvxs0AtQ
+              format: mp3
+      responses:
+        '202':
+          description: Job accepted; poll the job status endpoint.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobAccepted'
+              example:
+                jobId: 2b7e6c0a9f4d4c1e8a1b2c3d4e5f6071
+                status: queued
+        '400':
+          description: Invalid fields, malformed JSON, or an invalid URL/format.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: malformed_json
+                  message: request body is not valid JSON
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Request body exceeds 64 KiB.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          description: Content-Type was not application/json.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: The bounded queue is full or the job registry cannot free a slot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Unexpected server failure.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    get:
+      summary: Not allowed (GET never starts a conversion)
+      operationId: getConversionsNotAllowed
+      responses:
+        '405':
+          description: Use POST /v1/conversions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v1/jobs/{jobId}:
+    get:
+      summary: Job status
+      operationId: getJob
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Current job record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Unknown or expired job.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v1/jobs/{jobId}/result:
+    get:
+      summary: Converted file for a succeeded job
+      operationId: getJobResult
+      parameters:
+        - name: jobId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The converted media file, with its MIME type.
+          content:
+            audio/mpeg: {}
+            audio/wav: {}
+            video/mp4: {}
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Unknown or expired job, or the result is not ready.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    ConversionRequest:
+      type: object
+      required: [url, format]
+      additionalProperties: false
+      properties:
+        url:
+          type: string
+          description: https YouTube watch or youtu.be link. Local paths are rejected.
+          example: https://www.youtube.com/watch?v=EtOWvxs0AtQ
+        format:
+          type: string
+          enum: [mp3, mp4, wav]
+    JobAccepted:
+      type: object
+      required: [jobId, status]
+      properties:
+        jobId:
+          type: string
+        status:
+          type: string
+          enum: [queued]
+    Job:
+      type: object
+      required: [jobId, status, format, stage, createdAt, elapsedMs]
+      properties:
+        jobId:
+          type: string
+        status:
+          type: string
+          enum: [queued, running, succeeded, failed]
+        format:
+          type: string
+          enum: [mp3, mp4, wav]
+        stage:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        elapsedMs:
+          type: integer
+        mimeType:
+          type: string
+        bytes:
+          type: integer
+        error:
+          $ref: '#/components/schemas/ErrorDetail'
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          $ref: '#/components/schemas/ErrorDetail'
+    ErrorDetail:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          example: malformed_json
+        message:
+          type: string
+          example: request body is not valid JSON
